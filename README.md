@@ -159,7 +159,7 @@ Edit [compose.yaml](compose.yaml):
 
 - `MESHTASTIC_MUX_REAL_NODE_HOST`: your radio's IP (required).
 - `MESHTASTIC_MUX_LISTEN_PORT` and `ports`: change only to serve on a different port.
-- `image`: change `evandepol` to your GitHub owner if you use a fork's image.
+- `image`: change `yourgithubname` to your GitHub owner if you use a fork's image.
 
 ```bash
 docker compose up -d
