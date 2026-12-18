@@ -128,26 +128,74 @@ _PAGE = b"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
 <title>Mux metrics</title><style>
 body{font:15px system-ui;max-width:1100px;margin:2em auto;padding:0 1em;color:#20242a}
-table{border-collapse:collapse;width:100%;margin-bottom:1em}th,td{text-align:left;padding:.4em;border-bottom:1px solid #ddd}
+table{border-collapse:collapse;width:100%;margin-bottom:1em}th,td{text-align:left;padding:.4em;border-bottom:1px solid #ddd;white-space:nowrap}
 th{background:#eee}small{color:#555}pre{white-space:pre-wrap}svg{width:100%;height:100px;border:1px solid #ddd}
+.table-container{overflow-x:auto}abbr{cursor:help}#legend span{display:inline-block;margin:.2em 1em .2em 0}
 </style></head><body><h1>Mux metrics</h1>
-<p id="status">Loading...</p><p><small>Bytes are socket bytes. Client categories show frames received from
-the client and completely written to its socket, not confirmed delivery. History resets on restart.</small></p>
+<p id="status">Loading...</p><p><small>Send: client to mux (includes blocked frames; not proof of mesh transmission).
+Recv: mux to client socket (not proof of receipt). Bytes are socket bytes. History resets on restart.</small></p>
 <h2>Traffic rate</h2><p><small>Frames per second: radio to mux (blue), clients to mux (green).</small></p>
 <svg id="traffic" viewBox="0 0 1000 100" preserveAspectRatio="none" aria-label="Traffic rate chart"></svg>
 <h2>Connection activity</h2><p><small>Connections per second: upstream (blue), clients (green). Includes initial connections.</small></p>
 <svg id="connections" viewBox="0 0 1000 100" preserveAspectRatio="none" aria-label="Connection activity chart"></svg>
-<h2>Connected clients</h2><div id="clients"></div>
-<h2>Recent sessions</h2><div id="recent"></div>
+<p><small>Scroll tables horizontally to see all categories.</small></p>
+<h2>Connected clients</h2><div id="clients" class="table-container"></div>
+<h2>Recent sessions</h2><div id="recent" class="table-container"></div>
+<details open><summary>Category legend</summary><div id="legend"></div></details>
 <h2>Recent connection events</h2><pre id="events"></pre>
 <script>
-function table(id,rows) {
+const categoryNames = new Map([
+ ['packet:ADMIN_APP',['ADM','Administration packet']],
+ ['packet:POSITION_APP',['POS','Position packet']],
+ ['packet:TELEMETRY_APP',['TEL','Telemetry packet']],
+ ['packet:ROUTING_APP',['RTE','Routing packet']],
+ ['packet:TEXT_MESSAGE_APP',['TXT','Text message packet']],
+ ['packet:other',['PKT','Other or unidentified packet']],
+ ['control:want_config_id',['WCFG','Configuration request']],
+ ['control:heartbeat',['HBT','Heartbeat']],
+ ['control:my_info',['INFO','Local node information']],
+ ['control:deviceuiConfig',['UI','Device UI configuration']],
+ ['control:node_info',['NODE','Node information']],
+ ['control:metadata',['META','Device metadata']],
+ ['control:empty',['EMPTY','Control frame with no populated fields']],
+ ['control:channel',['CHAN','Channel configuration']],
+ ['control:config',['CFG','Device configuration']],
+ ['control:moduleConfig',['MOD','Module configuration']],
+ ['control:fileInfo',['FILE','File information']],
+ ['control:config_complete_id',['DONE','Configuration completion']],
+ ['control:queueStatus',['QUEUE','Radio queue status']],
+ ['undecodable',['ERR','Frame could not be decoded']],
+ ['unknown',['UNK','Category unavailable']]
+]);
+function categoryInfo(category){
+ return categoryNames.get(category) || [category,category];
+}
+function legend(categories){
+ const root=document.getElementById('legend');root.replaceChildren();
+ if(!categories.length){root.textContent='No categories observed.';return}
+ categories.forEach(category=>{
+  const [label,description]=categoryInfo(category),entry=document.createElement('span');
+  entry.textContent=label+' = '+description;entry.title=category;root.append(entry)
+ })
+}
+function table(id,rows,categories) {
  const root=document.getElementById(id); root.replaceChildren();
  if(!rows.length){root.textContent='None';return}
  const t=document.createElement('table'),h=document.createElement('tr');
- ['Session','Address','From client bytes / categories','To client bytes / written categories','Status'].forEach(x=>{let e=document.createElement('th');e.textContent=x;h.append(e)});t.append(h);
- rows.forEach(r=>{let tr=document.createElement('tr');
- [r.id,r.address+':'+r.port,r.bytes_from_client+' / '+JSON.stringify(r.frames_from_client),r.bytes_to_client+' / '+JSON.stringify(r.frames_written_to_client),r.disconnected_at?'Disconnected: '+r.reason:'Connected'].forEach(x=>{let e=document.createElement('td');e.textContent=x;tr.append(e)});t.append(tr)});root.append(t)
+ ['Session','Address','Status','Direction','Bytes'].forEach(x=>{let e=document.createElement('th');e.textContent=x;h.append(e)});
+ categories.forEach(category=>{let [label,description]=categoryInfo(category),th=document.createElement('th'),abbr=document.createElement('abbr');abbr.textContent=label;abbr.title=description+' ('+category+')';th.append(abbr);h.append(th)});
+ t.append(h);
+ rows.forEach(r=>{
+  let send=document.createElement('tr'),recv=document.createElement('tr');
+  function cell(row,value,span,title){let e=document.createElement('td');e.textContent=value;if(span)e.rowSpan=2;if(title)e.title=title;row.append(e)}
+  cell(send,r.id,true);cell(send,r.address+':'+r.port,true);
+  cell(send,r.disconnected_at?'Disconnected: '+r.reason:'Connected',true);
+  cell(send,'Send',false,'Client to mux; includes blocked frames and does not prove mesh transmission');cell(send,r.bytes_from_client);
+  categories.forEach(category=>cell(send,r.frames_from_client[category] || 0));
+  cell(recv,'Recv',false,'Mux to client socket; does not prove receipt by the client');cell(recv,r.bytes_to_client);
+  categories.forEach(category=>cell(recv,r.frames_written_to_client[category] || 0));
+  t.append(send,recv)
+ });root.append(t)
 }
 function chart(id,history,keys){
  const svg=document.getElementById(id);svg.replaceChildren();
@@ -160,7 +208,8 @@ async function update(){try{
  const response=await fetch('/api/metrics.json',{cache:'no-store'});if(!response.ok)throw Error('HTTP '+response.status);
  const m=await response.json(),s=m.history[m.history.length-1];
  document.getElementById('status').textContent=s?m.instance+' | Listener: '+(s.health.listener_alive&&s.health.listening?'healthy':'unavailable')+' | Upstream: '+s.health.upstream_state+' | Clients: '+s.health.client_count+' | Outbound queue: '+s.outbound_queued+' | Upstream connections: '+s.stats.upstream_connects+' | Client connections: '+s.stats.client_connects+' | Dropped: '+s.stats.frames_dropped+' | Blocked: '+s.stats.frames_blocked:'Waiting for first sample';
- table('clients',m.clients);table('recent',m.recent_clients.slice().reverse());
+ const categories=[...new Set([...m.clients,...m.recent_clients].flatMap(r=>[...Object.keys(r.frames_from_client),...Object.keys(r.frames_written_to_client)]))].sort();
+ table('clients',m.clients,categories);table('recent',m.recent_clients.slice().reverse(),categories);legend(categories);
  chart('traffic',m.history,['frames_from_node','frames_from_clients']);chart('connections',m.history,['upstream_connects','client_connects']);
  document.getElementById('events').textContent=m.transitions.slice(-30).reverse().map(e=>new Date(e.time*1000).toLocaleString()+' '+e.event+(e.client_id?' #'+e.client_id:'')).join('\\n')||'None';
  }catch(e){document.getElementById('status').textContent='Metrics unavailable: '+e.message}}

@@ -3,6 +3,7 @@ import io
 import json
 import os
 import selectors
+import shutil
 import socket
 import subprocess
 import sys
@@ -269,6 +270,72 @@ class MetricsTests(unittest.TestCase):
                 self.assertEqual(json.loads(body)["instance"], "test-instance")
             else:
                 self.assertIn(b"404", headers)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js unavailable")
+    def test_dashboard_renders_directional_category_columns(self):
+        client = {
+            "id": 3, "address": "192.0.2.1", "port": 1234,
+            "bytes_from_client": 156, "bytes_to_client": 43022,
+            "frames_from_client": {"packet:ADMIN_APP": 2, "control:heartbeat": 12},
+            "frames_written_to_client": {"packet:POSITION_APP": 170, "packet:NEW_APP": 4},
+            "disconnected_at": None, "reason": None,
+        }
+        recent = {
+            **client, "id": 5, "disconnected_at": 1, "reason": "closed",
+            "frames_from_client": {"control:want_config_id": 1},
+            "frames_written_to_client": {"control:node_info": 106},
+        }
+        data = {"instance": "test", "clients": [client], "recent_clients": [recent],
+                "history": [], "transitions": []}
+        setup = """
+const assert = require('assert');
+class Element {
+  constructor() { this.children = []; this.text = ''; }
+  set textContent(value) { this.text = String(value); this.children = []; }
+  get textContent() { return this.text + this.children.map(child => child.textContent).join(''); }
+  append(...children) { this.children.push(...children); }
+  replaceChildren(...children) { this.text = ''; this.children = children; }
+  setAttribute() {}
+}
+const elements = {};
+global.document = {
+  getElementById(id) { return elements[id] ||= new Element(); },
+  createElement() { return new Element(); },
+  createElementNS() { return new Element(); }
+};
+global.fetch = async () => ({ok:true, json:async () => (DATA)});
+global.setInterval = () => {};
+""".replace("DATA", json.dumps(data))
+        page = metrics_ui._PAGE.decode()
+        script = page.split("<script>", 1)[1].split("</script>", 1)[0]
+        checks = """
+setImmediate(() => {
+  const rows = elements.clients.children[0].children;
+  const headers = rows[0].children.map(cell => cell.textContent);
+  const index = name => headers.indexOf(name);
+  assert.strictEqual(rows.length, 3);
+  assert.strictEqual(rows[1].children[0].rowSpan, 2);
+  assert.strictEqual(rows[1].children[3].textContent, 'Send');
+  assert.strictEqual(rows[2].children[0].textContent, 'Recv');
+  assert.strictEqual(rows[1].children[index('ADM')].textContent, '2');
+  assert.strictEqual(rows[1].children[index('POS')].textContent, '0');
+  assert.strictEqual(rows[2].children[index('POS') - 3].textContent, '170');
+  assert.strictEqual(rows[2].children[index('packet:NEW_APP') - 3].textContent, '4');
+  assert.match(rows[0].children[index('POS')].children[0].title, /Position packet/);
+  assert.match(rows[1].children[3].title, /includes blocked frames/);
+  assert.match(elements.legend.textContent, /POS = Position packet/);
+  const recent = elements.recent.children[0].children;
+  assert.strictEqual(recent[1].children[index('WCFG')].textContent, '1');
+  assert.strictEqual(recent[2].children[index('NODE') - 3].textContent, '106');
+});
+"""
+        node = shutil.which("node")
+        assert node is not None
+        result = subprocess.run(
+            [node, "-e", setup + script + checks],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 class UpstreamQueueTests(unittest.TestCase):

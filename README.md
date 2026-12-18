@@ -162,9 +162,8 @@ Edit [compose.yaml](compose.yaml):
 - `image`: change `yourgithubname` to your GitHub owner if you use a fork's image.
 
 Images built from `main` include `:latest`. Each branch also gets a
-`branch-<name>-<hash>` tag: invalid tag characters become `-`, long names are
-truncated, and the hash distinguishes similar branch names. Find the exact tag
-in the workflow output or the repository's GHCR package.
+`branch-<name>` tag: invalid tag characters become `-` and long names are
+truncated. Branches with the same resulting tag overwrite each other's images.
 
 ```bash
 docker compose up -d
@@ -453,8 +452,9 @@ host, enable metrics and choose an appropriate bind address.
 The dashboard counts socket bytes, client-originated frames by category, and
 frames written to each client's socket by category. Socket writes are not
 confirmed delivery; client frames include blocked frames. JSON also includes
-frames queued to each client. Connection IDs identify sessions, not clients
-across reconnects. Samples are taken every five seconds;
+frames queued to each client. The dashboard shows send and receive rows per
+session; category headers have tooltips and a legend. Connection IDs identify
+sessions, not clients across reconnects. Samples are taken every five seconds;
 up to one hour of samples, 500 connection events, and 100 closed sessions are
 retained in memory and lost on restart. A connection count includes initial
 connections as well as reconnects. Unclassified frames are `undecodable` when

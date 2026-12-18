@@ -35,10 +35,9 @@ jobs:
         run: |
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
           branch="$(printf '%s' "$GITHUB_REF_NAME" | LC_ALL=C tr -c 'A-Za-z0-9_.-' '-')"
-          hash="$(printf '%s' "$GITHUB_REF_NAME" | sha256sum | cut -c1-16)"
           {
             echo 'tags<<EOF'
-            printf '%s:branch-%s-%s\n' "$image" "${branch:0:104}" "$hash"
+            printf '%s:branch-%s\n' "$image" "${branch:0:121}"
             if [[ "$GITHUB_REF" == "refs/heads/main" ]]; then
               printf '%s:latest\n' "$image"
             fi
