@@ -1,0 +1,220 @@
+"""Optional, in-memory metrics and read-only dashboard for the TCP mux."""
+
+from __future__ import annotations
+
+import json
+import logging
+import socket
+import threading
+import time
+from collections import deque
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from typing import Any, Callable, Deque, Dict, Iterable, Literal, Mapping, Optional, Tuple, TypedDict
+
+
+class ClientMetrics(TypedDict):
+    id: int
+    address: str
+    port: int
+    connected_at: float
+    disconnected_at: Optional[float]
+    reason: Optional[str]
+    bytes_from_client: int
+    bytes_to_client: int
+    frames_from_client: Dict[str, int]
+    frames_queued_to_client: Dict[str, int]
+    frames_written_to_client: Dict[str, int]
+
+
+def frame_category(metadata: Dict[str, object]) -> str:
+    if metadata.get("decode_status") != "decoded":
+        return "undecodable"
+    fields = metadata.get("frame_fields")
+    if not isinstance(fields, list):
+        return "unknown"
+    if "packet" in fields:
+        application = metadata.get("application")
+        return f"packet:{application}" if isinstance(application, str) else "packet:other"
+    return "control:" + ",".join(str(item) for item in fields) if fields else "control:empty"
+
+
+class Metrics:
+    """Track bounded session and sample history independently of audit consumers."""
+
+    def __init__(self, instance: str) -> None:
+        self.instance = instance
+        self.lock = threading.Lock()
+        self.clients: Dict[int, ClientMetrics] = {}
+        self.finished: Deque[ClientMetrics] = deque(maxlen=100)
+        self.history: Deque[Dict[str, object]] = deque(maxlen=720)
+        self.transitions: Deque[Dict[str, object]] = deque(maxlen=500)
+
+    def connect(self, cid: int, address: Tuple[str, int]) -> None:
+        with self.lock:
+            now = time.time()
+            self.clients[cid] = {
+                "id": cid, "address": address[0], "port": address[1],
+                "connected_at": now, "disconnected_at": None, "reason": None,
+                "bytes_from_client": 0, "bytes_to_client": 0,
+                "frames_from_client": {}, "frames_queued_to_client": {},
+                "frames_written_to_client": {},
+            }
+            self.transitions.append({"time": now, "event": "client_connected", "client_id": cid})
+
+    def disconnect(self, cid: int, reason: str) -> None:
+        with self.lock:
+            client = self.clients.pop(cid, None)
+            if client is not None:
+                now = time.time()
+                client["disconnected_at"] = now
+                client["reason"] = reason
+                self.finished.append(client)
+                self.transitions.append({"time": now, "event": "client_disconnected", "client_id": cid})
+
+    def transition(self, event: str) -> None:
+        with self.lock:
+            self.transitions.append({"time": time.time(), "event": event})
+
+    def bytes(self, cid: int, field: Literal["bytes_from_client", "bytes_to_client"], amount: int) -> None:
+        with self.lock:
+            client = self._find_client(cid)
+            if client is not None:
+                client[field] += amount
+
+    def frame(
+        self, cid: int,
+        field: Literal["frames_from_client", "frames_queued_to_client", "frames_written_to_client"],
+        category: str,
+    ) -> None:
+        with self.lock:
+            client = self._find_client(cid)
+            if client is not None:
+                counts = client[field]
+                counts[category] = counts.get(category, 0) + 1
+
+    def _find_client(self, cid: int) -> Optional[ClientMetrics]:
+        client = self.clients.get(cid)
+        if client is not None:
+            return client
+        return next((entry for entry in reversed(self.finished) if entry["id"] == cid), None)
+
+    def sample(self, stats: Mapping[str, object], health: Mapping[str, object], outbound_queued: int) -> None:
+        with self.lock:
+            self.history.append({
+                "time": time.time(), "stats": dict(stats), "health": dict(health),
+                "outbound_queued": outbound_queued,
+            })
+
+    def snapshot(self) -> Dict[str, object]:
+        with self.lock:
+            def copy_clients(clients: Iterable[ClientMetrics]) -> list[ClientMetrics]:
+                return [
+                    {**client, "frames_from_client": dict(client["frames_from_client"]),
+                     "frames_queued_to_client": dict(client["frames_queued_to_client"]),
+                     "frames_written_to_client": dict(client["frames_written_to_client"])}
+                    for client in clients
+                ]
+            return {
+                "schema_version": 1,
+                "instance": self.instance,
+                "clients": copy_clients(self.clients.values()),
+                "recent_clients": copy_clients(self.finished),
+                "history": list(self.history),
+                "transitions": list(self.transitions),
+            }
+
+
+_PAGE = b"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>Mux metrics</title><style>
+body{font:15px system-ui;max-width:1100px;margin:2em auto;padding:0 1em;color:#20242a}
+table{border-collapse:collapse;width:100%;margin-bottom:1em}th,td{text-align:left;padding:.4em;border-bottom:1px solid #ddd}
+th{background:#eee}small{color:#555}pre{white-space:pre-wrap}svg{width:100%;height:100px;border:1px solid #ddd}
+</style></head><body><h1>Mux metrics</h1>
+<p id="status">Loading...</p><p><small>Bytes are socket bytes. Client categories show frames received from
+the client and completely written to its socket, not confirmed delivery. History resets on restart.</small></p>
+<h2>Traffic rate</h2><p><small>Frames per second: radio to mux (blue), clients to mux (green).</small></p>
+<svg id="traffic" viewBox="0 0 1000 100" preserveAspectRatio="none" aria-label="Traffic rate chart"></svg>
+<h2>Connection activity</h2><p><small>Connections per second: upstream (blue), clients (green). Includes initial connections.</small></p>
+<svg id="connections" viewBox="0 0 1000 100" preserveAspectRatio="none" aria-label="Connection activity chart"></svg>
+<h2>Connected clients</h2><div id="clients"></div>
+<h2>Recent sessions</h2><div id="recent"></div>
+<h2>Recent connection events</h2><pre id="events"></pre>
+<script>
+function table(id,rows) {
+ const root=document.getElementById(id); root.replaceChildren();
+ if(!rows.length){root.textContent='None';return}
+ const t=document.createElement('table'),h=document.createElement('tr');
+ ['Session','Address','From client bytes / categories','To client bytes / written categories','Status'].forEach(x=>{let e=document.createElement('th');e.textContent=x;h.append(e)});t.append(h);
+ rows.forEach(r=>{let tr=document.createElement('tr');
+ [r.id,r.address+':'+r.port,r.bytes_from_client+' / '+JSON.stringify(r.frames_from_client),r.bytes_to_client+' / '+JSON.stringify(r.frames_written_to_client),r.disconnected_at?'Disconnected: '+r.reason:'Connected'].forEach(x=>{let e=document.createElement('td');e.textContent=x;tr.append(e)});t.append(tr)});root.append(t)
+}
+function chart(id,history,keys){
+ const svg=document.getElementById(id);svg.replaceChildren();
+ if(history.length<2)return;
+ let lines=keys.map(k=>history.slice(1).map((s,i)=>Math.max(0,(s.stats[k]-history[i].stats[k])/Math.max(.001,s.time-history[i].time))));
+ let max=Math.max(1,...lines.flat());
+ lines.forEach((v,i)=>{let p=document.createElementNS('http://www.w3.org/2000/svg','polyline');p.setAttribute('points',v.map((n,j)=>(j*1000/Math.max(1,v.length-1))+','+(98-n*96/max)).join(' '));p.setAttribute('fill','none');p.setAttribute('stroke',i?'green':'blue');p.setAttribute('stroke-width','2');svg.append(p)})
+}
+async function update(){try{
+ const response=await fetch('/api/metrics.json',{cache:'no-store'});if(!response.ok)throw Error('HTTP '+response.status);
+ const m=await response.json(),s=m.history[m.history.length-1];
+ document.getElementById('status').textContent=s?m.instance+' | Listener: '+(s.health.listener_alive&&s.health.listening?'healthy':'unavailable')+' | Upstream: '+s.health.upstream_state+' | Clients: '+s.health.client_count+' | Outbound queue: '+s.outbound_queued+' | Upstream connections: '+s.stats.upstream_connects+' | Client connections: '+s.stats.client_connects+' | Dropped: '+s.stats.frames_dropped+' | Blocked: '+s.stats.frames_blocked:'Waiting for first sample';
+ table('clients',m.clients);table('recent',m.recent_clients.slice().reverse());
+ chart('traffic',m.history,['frames_from_node','frames_from_clients']);chart('connections',m.history,['upstream_connects','client_connects']);
+ document.getElementById('events').textContent=m.transitions.slice(-30).reverse().map(e=>new Date(e.time*1000).toLocaleString()+' '+e.event+(e.client_id?' #'+e.client_id:'')).join('\\n')||'None';
+ }catch(e){document.getElementById('status').textContent='Metrics unavailable: '+e.message}}
+ update();setInterval(update,5000);
+</script></body></html>"""
+
+
+class MetricsServer:
+    def __init__(self, host: str, port: int, snapshot: Callable[[], Dict[str, object]]) -> None:
+        self.host = host
+        self.port = port
+        self.snapshot = snapshot
+        self.server: Optional[HTTPServer] = None
+        self.thread: Optional[threading.Thread] = None
+
+    def start(self) -> None:
+        snapshot = self.snapshot
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                if self.path == "/":
+                    body, content_type = _PAGE, "text/html; charset=utf-8"
+                elif self.path == "/api/metrics.json":
+                    body = json.dumps(snapshot(), separators=(",", ":")).encode("utf-8")
+                    content_type = "application/json"
+                else:
+                    self.send_error(404)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosiff")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: object) -> None:
+                logging.debug("metrics HTTP: " + format, *args)
+
+        class Server(HTTPServer):
+            def get_request(self) -> Tuple[socket.socket, Any]:
+                sock, addr = super().get_request()
+                sock.settimeout(2)
+                return sock, addr
+
+        self.server = Server((self.host, self.port), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, name="metrics-http", daemon=True)
+        self.thread.start()
+        logging.warning("metrics dashboard has no authentication or TLS; listening on %s:%d", self.host, self.port)
+
+    def stop(self) -> None:
+        if self.server is not None:
+            self.server.shutdown()
+            self.server.server_close()
+            if self.thread is not None:
+                self.thread.join(timeout=3)
+            self.server = None

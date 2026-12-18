@@ -28,6 +28,7 @@ from dataclasses import dataclass, field
 from typing import Deque, Dict, Iterable, List, Optional, Tuple
 
 from audit_stream import AuditServer, audit_record, decode_frame
+from metrics_ui import Metrics, MetricsServer, frame_category
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -101,6 +102,9 @@ AUDIT_PORT = int(os.environ.get("MESHTASTIC_MUX_AUDIT_PORT", "4406"))
 AUDIT_QUEUE_SIZE = int(os.environ.get("MESHTASTIC_MUX_AUDIT_QUEUE_SIZE", "1000"))
 AUDIT_MAX_CONSUMERS = int(os.environ.get("MESHTASTIC_MUX_AUDIT_MAX_CONSUMERS", "4"))
 AUDIT_SEND_TIMEOUT_SECONDS = float(os.environ.get("MESHTASTIC_MUX_AUDIT_SEND_TIMEOUT_SECONDS", "1"))
+METRICS_ENABLED = _env_bool("MESHTASTIC_MUX_METRICS_ENABLED", False)
+METRICS_HOST = os.environ.get("MESHTASTIC_MUX_METRICS_HOST", "127.0.0.1")
+METRICS_PORT = int(os.environ.get("MESHTASTIC_MUX_METRICS_PORT", "4407"))
 
 
 # =============================================================================
@@ -139,6 +143,7 @@ class Client:
     bytes_in: int = 0
     bytes_out: int = 0
     txbuf: bytearray = field(default_factory=bytearray)
+    metrics_segments: Deque[Tuple[int, str]] = field(default_factory=deque, repr=False)
     tx_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     @property
@@ -474,9 +479,15 @@ class MeshtasticTcpMux:
         self._status_thread: Optional[threading.Thread] = None
         self._health_thread: Optional[threading.Thread] = None
         self._watchdog_thread: Optional[threading.Thread] = None
+        self._metrics_thread: Optional[threading.Thread] = None
         self._thread_lock = threading.RLock()
         self._listener_progress_monotonic = time.monotonic()
         self._local_node_num: Optional[int] = None
+        self.metrics: Optional[Metrics] = Metrics(SERVICE_NAME) if METRICS_ENABLED else None
+        self.metrics_server: Optional[MetricsServer] = (
+            MetricsServer(METRICS_HOST, METRICS_PORT, self.metrics.snapshot)
+            if self.metrics is not None else None
+        )
         self.audit: Optional[AuditServer] = None
         if AUDIT_ENABLED:
             self.audit = AuditServer(
@@ -490,8 +501,15 @@ class MeshtasticTcpMux:
     def run(self) -> int:
         self._print_startup()
 
-        if self.audit is not None:
-            self.audit.start()
+        try:
+            if self.audit is not None:
+                self.audit.start()
+            if self.metrics_server is not None:
+                self.metrics_server.start()
+        except Exception:
+            if self.audit is not None:
+                self.audit.stop()
+            raise
 
         self._upstream_thread = self._start_thread("upstream", self._upstream_loop)
         self._start_listener_thread()
@@ -499,6 +517,8 @@ class MeshtasticTcpMux:
         self._status_thread = self._start_thread("status", self._status_loop)
         self._health_thread = self._start_thread("health", self._health_loop)
         self._watchdog_thread = self._start_thread("watchdog", self._watchdog_loop)
+        if self.metrics is not None:
+            self._metrics_thread = self._start_thread("metrics", self._metrics_loop)
 
         try:
             while not self.stop_event.is_set() and not self.exit_event.is_set():
@@ -529,6 +549,7 @@ class MeshtasticTcpMux:
                     self._status_thread,
                     self._health_thread,
                     self._watchdog_thread,
+                    self._metrics_thread,
                 )
                 if thread is not None
             ]
@@ -552,6 +573,8 @@ class MeshtasticTcpMux:
         self.stop_event.set()
         if self.audit is not None:
             self.audit.stop()
+        if self.metrics_server is not None:
+            self.metrics_server.stop()
         with self._upstream_lock:
             if self._upstream_sock is not None:
                 close_quietly(self._upstream_sock)
@@ -581,6 +604,7 @@ class MeshtasticTcpMux:
             "on" if self.audit is not None else "off",
             f" ({AUDIT_HOST}:{AUDIT_PORT})" if self.audit is not None else "",
         )
+        logging.info("metrics dashboard: %s", f"{METRICS_HOST}:{METRICS_PORT}" if self.metrics is not None else "off")
         if mesh_pb2 is None:
             logging.error("meshtastic protobuf package unavailable; enabled packet filters fail closed")
 
@@ -663,7 +687,7 @@ class MeshtasticTcpMux:
         if LOG_HEX_FRAMES:
             logging.debug("node frame: %s", frame.raw.hex())
 
-        self._broadcast(frame.raw)
+        self._broadcast(frame.raw, frame_category(metadata) if self.metrics is not None else "unknown")
 
     def _cache_frame(self, frame: Frame) -> None:
         if not CACHE_REPLAY_TO_NEW_CLIENTS:
@@ -772,6 +796,8 @@ class MeshtasticTcpMux:
             cid = self._next_client_id
             self._next_client_id += 1
             client = Client(sock=sock, addr=addr, cid=cid)
+            if self.metrics is not None:
+                self.metrics.connect(client.cid, client.addr)
             self.clients[cid] = client
 
         set_common_sockopts(sock)
@@ -781,6 +807,8 @@ class MeshtasticTcpMux:
         except Exception:
             with self.clients_lock:
                 self.clients.pop(client.cid, None)
+            if self.metrics is not None:
+                self.metrics.disconnect(client.cid, "registration_failed")
             close_quietly(sock)
             logging.exception("failed registering %s", client.name)
             raise
@@ -800,6 +828,8 @@ class MeshtasticTcpMux:
 
             client.last_seen = time.time()
             client.bytes_in += len(data)
+            if self.metrics is not None:
+                self.metrics.bytes(client.cid, "bytes_from_client", len(data))
 
             for frame in parser.feed(client.rxbuf, data):
                 self._handle_client_frame(client, selector, frame)
@@ -818,6 +848,8 @@ class MeshtasticTcpMux:
         summary = summarize_payload("to_radio", frame.payload)
         metadata, _parsed = decode_frame("client_to_radio", frame.payload)
         metadata = self._enrich_outbound_metadata(metadata)
+        if self.metrics is not None:
+            self.metrics.frame(client.cid, "frames_from_client", frame_category(metadata))
 
         if not allowed:
             self.stats.inc("frames_blocked")
@@ -880,6 +912,8 @@ class MeshtasticTcpMux:
                 self._safe_unregister(active_selector, client.sock)
         close_quietly(client.sock)
         self.stats.inc("client_disconnects")
+        if self.metrics is not None:
+            self.metrics.disconnect(client.cid, safe_disconnect_reason(reason))
         logging.info("%s disconnected: %s", client.name, reason)
         self._audit(
             "client_disconnected",
@@ -897,6 +931,8 @@ class MeshtasticTcpMux:
                 self._safe_unregister(selector, client.sock)
             close_quietly(client.sock)
             self.stats.inc("client_disconnects")
+            if self.metrics is not None:
+                self.metrics.disconnect(client.cid, "service_or_listener_close")
             logging.info("%s disconnected: %s", client.name, reason)
             self._audit(
                 "client_disconnected",
@@ -923,31 +959,36 @@ class MeshtasticTcpMux:
         if not frames:
             return
 
-        replay: List[bytes] = []
+        replay: List[Frame] = []
         replay_bytes = 0
         for frame in reversed(frames):
             if replay_bytes + len(frame.raw) > CACHE_REPLAY_MAX_BYTES:
                 break
-            replay.append(frame.raw)
+            replay.append(frame)
             replay_bytes += len(frame.raw)
         replay.reverse()
-        for raw in replay:
-            if not self._queue_client_data(client, raw, selector):
+        for frame in replay:
+            category = "unknown"
+            if self.metrics is not None:
+                metadata, _parsed = decode_frame("radio_to_clients", frame.payload)
+                category = frame_category(metadata)
+            if not self._queue_client_data(client, frame.raw, selector, category):
                 return
         logging.info("queued %d cached frames (%d bytes) for %s", len(replay), replay_bytes, client.name)
 
-    def _broadcast(self, data: bytes) -> None:
+    def _broadcast(self, data: bytes, category: str = "unknown") -> None:
         with self.clients_lock:
             clients = list(self.clients.values())
 
         for client in clients:
-            self._queue_client_data(client, data, None)
+            self._queue_client_data(client, data, None, category)
 
     def _queue_client_data(
         self,
         client: Client,
         data: bytes,
         selector: Optional[selectors.BaseSelector],
+        category: str = "unknown",
     ) -> bool:
         queue_full = False
         with client.tx_lock:
@@ -956,6 +997,9 @@ class MeshtasticTcpMux:
             else:
                 was_empty = not client.txbuf
                 client.txbuf.extend(data)
+                if self.metrics is not None:
+                    client.metrics_segments.append((len(data), category))
+                    self.metrics.frame(client.cid, "frames_queued_to_client", category)
         if queue_full:
             self.stats.inc("frames_dropped")
             self._disconnect_client(client, selector, "slow client send queue full")
@@ -992,7 +1036,19 @@ class MeshtasticTcpMux:
                 if sent <= 0:
                     raise ConnectionError("socket send returned 0")
                 del client.txbuf[:sent]
+                if self.metrics is not None:
+                    remaining = sent
+                    while remaining and client.metrics_segments:
+                        size, category = client.metrics_segments.popleft()
+                        if remaining < size:
+                            client.metrics_segments.appendleft((size - remaining, category))
+                            remaining = 0
+                        else:
+                            remaining -= size
+                            self.metrics.frame(client.cid, "frames_written_to_client", category)
             client.bytes_out += sent
+            if self.metrics is not None:
+                self.metrics.bytes(client.cid, "bytes_to_client", sent)
             with self.selector_lock:
                 with client.tx_lock:
                     drained = not client.txbuf
@@ -1240,6 +1296,16 @@ class MeshtasticTcpMux:
                 audit["audit_dropped"],
             )
 
+    def _metrics_loop(self) -> None:
+        assert self.metrics is not None
+        while not self.stop_event.is_set():
+            stats = self.stats.snapshot()
+            # The legacy frames_to_clients counter counts buffer drains, not frames.
+            del stats["frames_to_clients"]
+            self.metrics.sample(stats, self._health_snapshot(), self.outbound.qsize())
+            if self.stop_event.wait(5):
+                break
+
     def _audit(
         self,
         event: str,
@@ -1247,6 +1313,10 @@ class MeshtasticTcpMux:
         disposition: Optional[str] = None,
         **values: object,
     ) -> None:
+        if self.metrics is not None and event in (
+            "upstream_connected", "upstream_disconnected", "upstream_idle_timeout"
+        ):
+            self.metrics.transition(event)
         if self.audit is not None:
             self.audit.emit(audit_record(event, direction, disposition, **values))
 
@@ -1305,6 +1375,9 @@ def show_config() -> None:
     print(f"AUDIT_PORT={AUDIT_PORT}")
     print(f"AUDIT_QUEUE_SIZE={AUDIT_QUEUE_SIZE}")
     print(f"AUDIT_MAX_CONSUMERS={AUDIT_MAX_CONSUMERS}")
+    print(f"METRICS_ENABLED={METRICS_ENABLED}")
+    print(f"METRICS_HOST={METRICS_HOST}")
+    print(f"METRICS_PORT={METRICS_PORT}")
     print(f"START1=0x{START1:02X}")
     print(f"START2=0x{START2:02X}")
     print(f"ALT_START2_VALUES={[hex(v) for v in ALT_START2_VALUES]}")

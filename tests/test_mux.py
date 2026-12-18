@@ -1,4 +1,6 @@
 import importlib.util
+import io
+import json
 import os
 import selectors
 import socket
@@ -9,6 +11,7 @@ import time
 import unittest
 from pathlib import Path
 from unittest import mock
+import metrics_ui
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -156,6 +159,116 @@ class BackpressureTests(unittest.TestCase):
             service._replay_cache(client, selector)
         self.assertLessEqual(len(client.txbuf), 20)
         self.assertGreater(len(client.txbuf), 0)
+
+
+class MetricsTests(unittest.TestCase):
+    @unittest.skipIf(mux.mesh_pb2 is None, "Meshtastic protobuf package unavailable")
+    def test_synthetic_protobuf_categories(self):
+        outbound = mux.mesh_pb2.ToRadio()
+        outbound.packet.decoded.portnum = mux.portnums_pb2.TEXT_MESSAGE_APP
+        inbound = mux.mesh_pb2.FromRadio()
+        inbound.my_info.my_node_num = 42
+        self.assertEqual(
+            metrics_ui.frame_category(mux.decode_frame("client_to_radio", outbound.SerializeToString())[0]),
+            "packet:TEXT_MESSAGE_APP",
+        )
+        self.assertEqual(
+            metrics_ui.frame_category(mux.decode_frame("radio_to_clients", inbound.SerializeToString())[0]),
+            "control:my_info",
+        )
+
+    def test_partial_and_coalesced_writes_count_complete_frames_per_client(self):
+        service = mux.MeshtasticTcpMux()
+        service.metrics = metrics_ui.Metrics("test-instance")
+        sockets = [mock.Mock(), mock.Mock()]
+        clients = [mux.Client(sock, ("local", i), i) for i, sock in enumerate(sockets, 1)]
+        for client in clients:
+            service.metrics.connect(client.cid, client.addr)
+            service.clients[client.cid] = client
+        selector = mock.Mock()
+        service._broadcast(b"abc", "packet:TEXT_MESSAGE_APP")
+        service._broadcast(b"defgh", "control:my_info")
+        sockets[0].send.side_effect = [2, 3, 3]
+        service._write_client(clients[0], selector)
+        first = service.metrics.snapshot()["clients"][0]
+        self.assertEqual(first["frames_written_to_client"], {})
+        service._write_client(clients[0], selector)
+        service._write_client(clients[0], selector)
+        records = service.metrics.snapshot()["clients"]
+        self.assertEqual(records[0]["bytes_to_client"], 8)
+        self.assertEqual(records[0]["frames_written_to_client"], {
+            "packet:TEXT_MESSAGE_APP": 1, "control:my_info": 1,
+        })
+        self.assertEqual(records[1]["bytes_to_client"], 0)
+        self.assertEqual(records[1]["frames_queued_to_client"], {
+            "packet:TEXT_MESSAGE_APP": 1, "control:my_info": 1,
+        })
+        self.assertEqual(records[1]["frames_written_to_client"], {})
+
+    def test_blocked_frame_and_disconnected_session_are_retained(self):
+        service = mux.MeshtasticTcpMux()
+        service.metrics = metrics_ui.Metrics("test-instance")
+        client = mux.Client(mock.Mock(), ("local", 1), 1)
+        service.clients[1] = client
+        service.metrics.connect(1, client.addr)
+        metadata = {"decode_status": "decoded", "frame_fields": ["packet"], "application": "ADMIN_APP"}
+        frame = mux.Frame(b"x", mux.pack_frame(b"x"))
+        with mock.patch.object(mux, "client_frame_allowed", return_value=(False, "blocked")), \
+             mock.patch.object(mux, "decode_frame", return_value=(metadata, None)), \
+             mock.patch.object(mux, "summarize_payload", return_value=""):
+            service._handle_client_frame(client, mock.Mock(), frame)
+        service._disconnect_client(client, None, "closed")
+        snapshot = service.metrics.snapshot()
+        self.assertEqual(snapshot["instance"], "test-instance")
+        self.assertEqual(snapshot["recent_clients"][0]["frames_from_client"], {"packet:ADMIN_APP": 1})
+        self.assertEqual([event["event"] for event in snapshot["transitions"]],
+                         ["client_connected", "client_disconnected"])
+        self.assertEqual(metrics_ui.frame_category({"decode_status": "protobuf_unavailable"}), "undecodable")
+
+    def test_upstream_reconnect_events_are_recorded_without_audit(self):
+        service = mux.MeshtasticTcpMux()
+        service.metrics = metrics_ui.Metrics("test-instance")
+        for event in ("upstream_connected", "upstream_disconnected", "upstream_connected"):
+            service._audit(event)
+        self.assertEqual(
+            [entry["event"] for entry in service.metrics.snapshot()["transitions"]],
+            ["upstream_connected", "upstream_disconnected", "upstream_connected"],
+        )
+
+    def test_dashboard_and_json_routes_use_same_snapshot(self):
+        handlers = []
+
+        def capture(_server, _address, handler):
+            handlers.append(handler)
+
+        class FakeSocket:
+            def __init__(self, path):
+                self.request = io.BytesIO(f"GET {path} HTTP/1.0\r\n\r\n".encode())
+                self.response = bytearray()
+
+            def makefile(self, _mode, _buffering):
+                return self.request
+
+            def sendall(self, data):
+                self.response.extend(data)
+
+        metrics = metrics_ui.Metrics("test-instance")
+        server = metrics_ui.MetricsServer("127.0.0.1", 4407, metrics.snapshot)
+        with mock.patch.object(metrics_ui.HTTPServer, "__init__", autospec=True, side_effect=capture), \
+             mock.patch.object(metrics_ui.threading, "Thread"):
+            server.start()
+        for path in ("/", "/api/metrics.json", "/missing"):
+            sock = FakeSocket(path)
+            handlers[0](sock, ("local", 1), server.server)
+            headers, body = bytes(sock.response).split(b"\r\n\r\n", 1)
+            if path == "/":
+                self.assertIn(b"200 OK", headers)
+                self.assertIn(b"fetch('/api/metrics.json'", body)
+            elif path.endswith(".json"):
+                self.assertIn(b"Content-Type: application/json", headers)
+                self.assertEqual(json.loads(body)["instance"], "test-instance")
+            else:
+                self.assertIn(b"404", headers)
 
 
 class UpstreamQueueTests(unittest.TestCase):

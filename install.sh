@@ -8,6 +8,7 @@ SRC_FILE="meshtastic_tcp_mux.py"
 VERSION_FILE="VERSION.txt"
 REQUIREMENTS_FILE="requirements.txt"
 AUDIT_FILE="audit_stream.py"
+METRICS_FILE="metrics_ui.py"
 DEFAULT_FILE="/etc/default/${APP_NAME}"
 MODE=""
 ENABLE_AUDIT="false"
@@ -98,6 +99,7 @@ if [[ -f "${VERSION_FILE}" ]]; then
 fi
 cp "${REQUIREMENTS_FILE}" "${APP_DIR}/${REQUIREMENTS_FILE}"
 cp "${AUDIT_FILE}" "${APP_DIR}/${AUDIT_FILE}"
+cp "${METRICS_FILE}" "${APP_DIR}/${METRICS_FILE}"
 
 if [[ "${MODE}" == "upgrade" && -n "${BACKUP_DIR}" ]]; then
   python3 - "${BACKUP_DIR}/${SRC_FILE}" "${APP_DIR}/${SRC_FILE}" <<'PY'

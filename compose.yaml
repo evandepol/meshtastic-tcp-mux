@@ -7,8 +7,16 @@ services:
       #MESHTASTIC_MUX_REAL_NODE_HOST: "192.168.86.130"
       MESHTASTIC_MUX_REAL_NODE_HOST: "x.x.x.x"
       MESHTASTIC_MUX_REAL_NODE_PORT: "4403"
+      
       MESHTASTIC_MUX_LISTEN_HOST: "0.0.0.0"
       # Change this to the port you want to provide the service on to downstream clients
       MESHTASTIC_MUX_LISTEN_PORT: "4403"
+
+      # Uncomment these and the port below to enable the unauthenticated dashboard on a trusted LAN.
+      # MESHTASTIC_MUX_METRICS_ENABLED: "true"
+      # MESHTASTIC_MUX_METRICS_HOST: "0.0.0.0"
+      # MESHTASTIC_MUX_METRICS_PORT: "4407"
     ports:
       - "4403:4403/tcp"
+      # Match the container port to MESHTASTIC_MUX_METRICS_PORT.
+      # - "4407:4407/tcp"

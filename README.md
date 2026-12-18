@@ -428,3 +428,29 @@ ignore unknown fields and reject unsupported major schema versions.
 The stream can report only evidence seen by this MUX: traffic from its attached
 radio, connected clients, and any MQTT path represented in those frames. It
 cannot reveal traffic those sources never deliver to the MUX.
+
+## Metrics dashboard
+
+The optional dashboard and JSON endpoint are disabled by default. To enable
+them, set `MESHTASTIC_MUX_METRICS_ENABLED=true`. The default address is
+`127.0.0.1:4407`; `/` serves the dashboard and `/api/metrics.json` serves
+versioned JSON.
+The JSON contains `instance`, active `clients`, `recent_clients`, sampled
+`history` (including health and counters), and connection `transitions`.
+
+For Docker Compose LAN access, uncomment the dashboard environment values and
+port mapping in [compose.yaml](compose.yaml); if changing the metrics port,
+also update the container side of the mapping. The dashboard has **no
+authentication or TLS**: use only on a trusted LAN and restrict access with a
+firewall. It exposes client addresses and traffic metadata. On a non-container
+host, enable metrics and choose an appropriate bind address.
+
+The dashboard counts socket bytes, client-originated frames by category, and
+frames written to each client's socket by category. Socket writes are not
+confirmed delivery; client frames include blocked frames. JSON also includes
+frames queued to each client. Connection IDs identify sessions, not clients
+across reconnects. Samples are taken every five seconds;
+up to one hour of samples, 500 connection events, and 100 closed sessions are
+retained in memory and lost on restart. A connection count includes initial
+connections as well as reconnects. Unclassified frames are `undecodable` when
+protobuf decoding is unavailable or fails.
