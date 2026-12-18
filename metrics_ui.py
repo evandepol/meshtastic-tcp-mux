@@ -127,13 +127,16 @@ class Metrics:
 _PAGE = b"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
 <title>Mux metrics</title><style>
-body{font:15px system-ui;max-width:1100px;margin:2em auto;padding:0 1em;color:#20242a}
+body{font:15px system-ui;margin:1em;padding:0;color:#20242a}
 table{border-collapse:collapse;width:100%;margin-bottom:1em}th,td{text-align:left;padding:.4em;border-bottom:1px solid #ddd;white-space:nowrap}
 th{background:#eee}small{color:#555}pre{white-space:pre-wrap}svg{width:100%;height:100px;border:1px solid #ddd}
 .table-container{overflow-x:auto}abbr{cursor:help}#legend span{display:inline-block;margin:.2em 1em .2em 0}
+@keyframes send-activity{from{background-color:rgb(110,190,130)}to{background-color:transparent}}
+@keyframes recv-activity{from{background-color:rgb(120,180,220)}to{background-color:transparent}}
 </style></head><body><h1>Mux metrics</h1>
 <p id="status">Loading...</p><p><small>Send: client to mux (includes blocked frames; not proof of mesh transmission).
-Recv: mux to client socket (not proof of receipt). Bytes are socket bytes. History resets on restart.</small></p>
+Recv: mux to client socket (not proof of receipt). Bytes are socket bytes. Green/blue cells show send/receive
+activity detected on refresh and fade over 10 seconds. History resets on restart.</small></p>
 <h2>Traffic rate</h2><p><small>Frames per second: radio to mux (blue), clients to mux (green).</small></p>
 <svg id="traffic" viewBox="0 0 1000 100" preserveAspectRatio="none" aria-label="Traffic rate chart"></svg>
 <h2>Connection activity</h2><p><small>Connections per second: upstream (blue), clients (green). Includes initial connections.</small></p>
@@ -167,6 +170,9 @@ const categoryNames = new Map([
  ['undecodable',['ERR','Frame could not be decoded']],
  ['unknown',['UNK','Category unavailable']]
 ]);
+let previousValues = null;
+const activeSince = new Map();
+let refreshing = false;
 function categoryInfo(category){
  return categoryNames.get(category) || [category,category];
 }
@@ -178,7 +184,7 @@ function legend(categories){
   entry.textContent=label+' = '+description;entry.title=category;root.append(entry)
  })
 }
-function table(id,rows,categories) {
+function table(id,rows,categories,now,nextValues) {
  const root=document.getElementById(id); root.replaceChildren();
  if(!rows.length){root.textContent='None';return}
  const t=document.createElement('table'),h=document.createElement('tr');
@@ -187,13 +193,26 @@ function table(id,rows,categories) {
  t.append(h);
  rows.forEach(r=>{
   let send=document.createElement('tr'),recv=document.createElement('tr');
-  function cell(row,value,span,title){let e=document.createElement('td');e.textContent=value;if(span)e.rowSpan=2;if(title)e.title=title;row.append(e)}
+  function cell(row,value,span,title){let e=document.createElement('td');e.textContent=value;if(span)e.rowSpan=2;if(title)e.title=title;row.append(e);return e}
+  function metric(row,value,direction,name){
+   const e=cell(row,value),key=JSON.stringify([r.id,r.connected_at,direction,name]);
+   const previous=previousValues === null ? undefined : previousValues.get(key);
+   if(previousValues !== null && value > (previous ?? 0)) activeSince.set(key,now);
+   else if(previous !== undefined && value < previous) activeSince.delete(key);
+   nextValues.set(key,value);
+   const started=activeSince.get(key);
+   if(started !== undefined){
+    const elapsed=now-started;
+    if(elapsed < 10000) e.style.animation=direction+'-activity 10s linear -'+(elapsed/1000)+'s';
+    else activeSince.delete(key);
+   }
+  }
   cell(send,r.id,true);cell(send,r.address+':'+r.port,true);
   cell(send,r.disconnected_at?'Disconnected: '+r.reason:'Connected',true);
-  cell(send,'Send',false,'Client to mux; includes blocked frames and does not prove mesh transmission');cell(send,r.bytes_from_client);
-  categories.forEach(category=>cell(send,r.frames_from_client[category] || 0));
-  cell(recv,'Recv',false,'Mux to client socket; does not prove receipt by the client');cell(recv,r.bytes_to_client);
-  categories.forEach(category=>cell(recv,r.frames_written_to_client[category] || 0));
+  cell(send,'Send',false,'Client to mux; includes blocked frames and does not prove mesh transmission');metric(send,r.bytes_from_client,'send','bytes');
+  categories.forEach(category=>metric(send,r.frames_from_client[category] || 0,'send','category:'+category));
+  cell(recv,'Recv',false,'Mux to client socket; does not prove receipt by the client');metric(recv,r.bytes_to_client,'recv','bytes');
+  categories.forEach(category=>metric(recv,r.frames_written_to_client[category] || 0,'recv','category:'+category));
   t.append(send,recv)
  });root.append(t)
 }
@@ -204,15 +223,18 @@ function chart(id,history,keys){
  let max=Math.max(1,...lines.flat());
  lines.forEach((v,i)=>{let p=document.createElementNS('http://www.w3.org/2000/svg','polyline');p.setAttribute('points',v.map((n,j)=>(j*1000/Math.max(1,v.length-1))+','+(98-n*96/max)).join(' '));p.setAttribute('fill','none');p.setAttribute('stroke',i?'green':'blue');p.setAttribute('stroke-width','2');svg.append(p)})
 }
-async function update(){try{
+async function update(){if(refreshing)return;refreshing=true;try{
  const response=await fetch('/api/metrics.json',{cache:'no-store'});if(!response.ok)throw Error('HTTP '+response.status);
  const m=await response.json(),s=m.history[m.history.length-1];
  document.getElementById('status').textContent=s?m.instance+' | Listener: '+(s.health.listener_alive&&s.health.listening?'healthy':'unavailable')+' | Upstream: '+s.health.upstream_state+' | Clients: '+s.health.client_count+' | Outbound queue: '+s.outbound_queued+' | Upstream connections: '+s.stats.upstream_connects+' | Client connections: '+s.stats.client_connects+' | Dropped: '+s.stats.frames_dropped+' | Blocked: '+s.stats.frames_blocked:'Waiting for first sample';
  const categories=[...new Set([...m.clients,...m.recent_clients].flatMap(r=>[...Object.keys(r.frames_from_client),...Object.keys(r.frames_written_to_client)]))].sort();
- table('clients',m.clients,categories);table('recent',m.recent_clients.slice().reverse(),categories);legend(categories);
+ const now=performance.now(),nextValues=new Map();
+ table('clients',m.clients,categories,now,nextValues);table('recent',m.recent_clients.slice().reverse(),categories,now,nextValues);legend(categories);
+ for(const key of activeSince.keys()) if(!nextValues.has(key)) activeSince.delete(key);
+ previousValues=nextValues;
  chart('traffic',m.history,['frames_from_node','frames_from_clients']);chart('connections',m.history,['upstream_connects','client_connects']);
  document.getElementById('events').textContent=m.transitions.slice(-30).reverse().map(e=>new Date(e.time*1000).toLocaleString()+' '+e.event+(e.client_id?' #'+e.client_id:'')).join('\\n')||'None';
- }catch(e){document.getElementById('status').textContent='Metrics unavailable: '+e.message}}
+ }catch(e){document.getElementById('status').textContent='Metrics unavailable: '+e.message}finally{refreshing=false}}
  update();setInterval(update,5000);
 </script></body></html>"""
 

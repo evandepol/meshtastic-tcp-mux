@@ -275,6 +275,7 @@ class MetricsTests(unittest.TestCase):
     def test_dashboard_renders_directional_category_columns(self):
         client = {
             "id": 3, "address": "192.0.2.1", "port": 1234,
+            "connected_at": 1,
             "bytes_from_client": 156, "bytes_to_client": 43022,
             "frames_from_client": {"packet:ADMIN_APP": 2, "control:heartbeat": 12},
             "frames_written_to_client": {"packet:POSITION_APP": 170, "packet:NEW_APP": 4},
@@ -282,6 +283,7 @@ class MetricsTests(unittest.TestCase):
         }
         recent = {
             **client, "id": 5, "disconnected_at": 1, "reason": "closed",
+            "connected_at": 2,
             "frames_from_client": {"control:want_config_id": 1},
             "frames_written_to_client": {"control:node_info": 106},
         }
@@ -290,7 +292,7 @@ class MetricsTests(unittest.TestCase):
         setup = """
 const assert = require('assert');
 class Element {
-  constructor() { this.children = []; this.text = ''; }
+  constructor() { this.children = []; this.text = ''; this.style = {}; }
   set textContent(value) { this.text = String(value); this.children = []; }
   get textContent() { return this.text + this.children.map(child => child.textContent).join(''); }
   append(...children) { this.children.push(...children); }
@@ -303,13 +305,16 @@ global.document = {
   createElement() { return new Element(); },
   createElementNS() { return new Element(); }
 };
-global.fetch = async () => ({ok:true, json:async () => (DATA)});
+let clock = 0;
+global.performance = {now: () => clock};
+let sample = DATA;
+global.fetch = async () => ({ok:true, json:async () => sample});
 global.setInterval = () => {};
 """.replace("DATA", json.dumps(data))
         page = metrics_ui._PAGE.decode()
         script = page.split("<script>", 1)[1].split("</script>", 1)[0]
         checks = """
-setImmediate(() => {
+setImmediate(async () => {
   const rows = elements.clients.children[0].children;
   const headers = rows[0].children.map(cell => cell.textContent);
   const index = name => headers.indexOf(name);
@@ -327,6 +332,49 @@ setImmediate(() => {
   const recent = elements.recent.children[0].children;
   assert.strictEqual(recent[1].children[index('WCFG')].textContent, '1');
   assert.strictEqual(recent[2].children[index('NODE') - 3].textContent, '106');
+
+  function metric(direction, label, section = 'clients') {
+    const table = elements[section].children[0].children;
+    const columns = table[0].children.map(cell => cell.textContent);
+    return table[direction === 'send' ? 1 : 2].children[columns.indexOf(label) - (direction === 'send' ? 0 : 3)];
+  }
+  assert.strictEqual(metric('send', 'ADM').style.animation, undefined);
+  clock = 5000;
+  sample.clients[0].bytes_from_client++;
+  sample.clients[0].frames_from_client['packet:ADMIN_APP']++;
+  sample.clients[0].frames_from_client['packet:NEW_APP'] = 1;
+  sample.clients[0].frames_written_to_client['packet:POSITION_APP']++;
+  await update();
+  assert.strictEqual(metric('send', 'Bytes').style.animation, 'send-activity 10s linear -0s');
+  assert.strictEqual(metric('send', 'ADM').style.animation, 'send-activity 10s linear -0s');
+  assert.strictEqual(metric('send', 'packet:NEW_APP').style.animation, 'send-activity 10s linear -0s');
+  assert.strictEqual(metric('recv', 'POS').style.animation, 'recv-activity 10s linear -0s');
+  assert.strictEqual(metric('send', 'HBT').style.animation, undefined);
+  assert.strictEqual(metric('recv', 'Bytes').style.animation, undefined);
+  clock = 10000;
+  await update();
+  assert.strictEqual(metric('send', 'ADM').style.animation, 'send-activity 10s linear -5s');
+  clock = 12000;
+  sample.clients[0].frames_from_client['packet:ADMIN_APP']++;
+  await update();
+  assert.strictEqual(metric('send', 'ADM').style.animation, 'send-activity 10s linear -0s');
+  assert.strictEqual(metric('recv', 'POS').style.animation, 'recv-activity 10s linear -7s');
+  clock = 15000;
+  await update();
+  assert.strictEqual(metric('send', 'Bytes').style.animation, undefined);
+  assert.strictEqual(metric('recv', 'POS').style.animation, undefined);
+  assert.strictEqual(metric('send', 'ADM').style.animation, 'send-activity 10s linear -3s');
+  const moved = sample.clients.shift();
+  moved.disconnected_at = 15;
+  moved.reason = 'closed';
+  sample.recent_clients.push(moved);
+  clock = 16000;
+  await update();
+  assert.strictEqual(metric('send', 'ADM', 'recent').style.animation, 'send-activity 10s linear -4s');
+  moved.frames_from_client['packet:ADMIN_APP'] = 0;
+  clock = 17000;
+  await update();
+  assert.strictEqual(metric('send', 'ADM', 'recent').style.animation, undefined);
 });
 """
         node = shutil.which("node")
