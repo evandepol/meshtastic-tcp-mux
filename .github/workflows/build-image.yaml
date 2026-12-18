@@ -3,8 +3,7 @@ name: Build and publish image
 on:
   push:
     branches:
-      - main
-      - docker-compose
+      - "**"
   workflow_dispatch:
 
 permissions:
@@ -13,6 +12,7 @@ permissions:
 
 jobs:
   build:
+    if: github.ref_type == 'branch'
     runs-on: ubuntu-latest
 
     steps:
@@ -29,13 +29,26 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Compute image name
-        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+      - name: Compute image tags
+        id: image
+        shell: bash
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          branch="$(printf '%s' "$GITHUB_REF_NAME" | LC_ALL=C tr -c 'A-Za-z0-9_.-' '-')"
+          hash="$(printf '%s' "$GITHUB_REF_NAME" | sha256sum | cut -c1-16)"
+          {
+            echo 'tags<<EOF'
+            printf '%s:branch-%s-%s\n' "$image" "${branch:0:104}" "$hash"
+            if [[ "$GITHUB_REF" == "refs/heads/main" ]]; then
+              printf '%s:latest\n' "$image"
+            fi
+            echo EOF
+          } >> "$GITHUB_OUTPUT"
 
       - name: Build and push
         uses: docker/build-push-action@v7
         with:
           context: .
           push: true
-          tags: ${{ env.IMAGE }}:latest
+          tags: ${{ steps.image.outputs.tags }}
 

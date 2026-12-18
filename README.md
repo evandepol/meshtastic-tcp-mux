@@ -161,6 +161,11 @@ Edit [compose.yaml](compose.yaml):
 - `MESHTASTIC_MUX_LISTEN_PORT` and `ports`: change only to serve on a different port.
 - `image`: change `yourgithubname` to your GitHub owner if you use a fork's image.
 
+Images built from `main` include `:latest`. Each branch also gets a
+`branch-<name>-<hash>` tag: invalid tag characters become `-`, long names are
+truncated, and the hash distinguishes similar branch names. Find the exact tag
+in the workflow output or the repository's GHCR package.
+
 ```bash
 docker compose up -d
 ```
