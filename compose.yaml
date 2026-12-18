@@ -1,6 +1,6 @@
 services:
   meshtastic-tcp-mux:
-    image: ghcr.io/evandepol/meshtastic-tcp-mux:latest
+    image: ghcr.io/yourgithubname/meshtastic-tcp-mux:latest
     restart: unless-stopped
     environment:
       # Set this to the IP address of your meshtastic device that is reachable within your network
@@ -12,4 +12,3 @@ services:
       MESHTASTIC_MUX_LISTEN_PORT: "4403"
     ports:
       - "4403:4403/tcp"
-
