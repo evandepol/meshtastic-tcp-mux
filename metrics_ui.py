@@ -16,6 +16,8 @@ class ClientMetrics(TypedDict):
     id: int
     address: str
     port: int
+    listen_port: int
+    listen_label: str
     connected_at: float
     disconnected_at: Optional[float]
     reason: Optional[str]
@@ -49,11 +51,12 @@ class Metrics:
         self.history: Deque[Dict[str, object]] = deque(maxlen=720)
         self.transitions: Deque[Dict[str, object]] = deque(maxlen=500)
 
-    def connect(self, cid: int, address: Tuple[str, int]) -> None:
+    def connect(self, cid: int, address: Tuple[str, int], listen_port: int, listen_label: str) -> None:
         with self.lock:
             now = time.time()
             self.clients[cid] = {
                 "id": cid, "address": address[0], "port": address[1],
+                "listen_port": listen_port, "listen_label": listen_label,
                 "connected_at": now, "disconnected_at": None, "reason": None,
                 "bytes_from_client": 0, "bytes_to_client": 0,
                 "frames_from_client": {}, "frames_queued_to_client": {},
@@ -236,7 +239,7 @@ function table(id,rows,categories,now,nextValues) {
  const root=document.getElementById(id); root.replaceChildren();
  if(!rows.length){root.textContent='None';return}
  const t=document.createElement('table'),h=document.createElement('tr');
- ['Session','Peer address','Status','Direction','Bytes'].forEach(x=>{let e=document.createElement('th');e.textContent=x;if(x==='Peer address')e.title='TCP peer seen by the mux; NAT or a proxy may hide the original client address';h.append(e)});
+ ['Session','Peer address','Listener','Status','Direction','Bytes'].forEach(x=>{let e=document.createElement('th');e.textContent=x;if(x==='Peer address')e.title='TCP peer seen by the mux; NAT or a proxy may hide the original client address';if(x==='Listener')e.title='Configured listener label and port; not verified client identity';h.append(e)});
  categories.forEach(category=>{let [label,description]=categoryInfo(category),th=document.createElement('th'),abbr=document.createElement('abbr');abbr.textContent=label;abbr.title=description+' ('+category+')';th.append(abbr);h.append(th)});
  t.append(h);
  rows.forEach(r=>{
@@ -256,6 +259,7 @@ function table(id,rows,categories,now,nextValues) {
    }
   }
   cell(send,r.id,true);cell(send,r.address+':'+r.port,true);
+  cell(send,(r.listen_label ? r.listen_label+' ('+r.listen_port+')' : r.listen_port ?? '-'),true);
   cell(send,r.disconnected_at?'Disconnected: '+r.reason:'Connected',true);
   cell(send,'Send',false,'Client to mux; includes blocked frames and does not prove mesh transmission');metric(send,r.bytes_from_client,'send','bytes');
   categories.forEach(category=>metric(send,r.frames_from_client[category] || 0,'send','category:'+category));

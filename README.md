@@ -158,12 +158,32 @@ sudo ./install.sh
 Edit [compose.yaml](compose.yaml):
 
 - `MESHTASTIC_MUX_REAL_NODE_HOST`: your radio's IP (required).
-- `MESHTASTIC_MUX_LISTEN_PORT` and `ports`: change only to serve on a different port.
+- `MESHTASTIC_MUX_LISTEN_PORT` and `ports`: change to serve on different ports.
 - `image`: change `yourgithubname` to your GitHub owner if you use a fork's image.
 
 Images built from `main` include `:latest`. Each branch also gets a
 `branch-<name>` tag: invalid tag characters become `-` and long names are
 truncated. Branches with the same resulting tag overwrite each other's images.
+
+To label expected clients, configure one listener per label and publish each
+container port:
+
+```yaml
+environment:
+  MESHTASTIC_MUX_LISTEN_PORT: "4403,4404"
+  MESHTASTIC_MUX_LISTEN_LABELS: "Phone,Bot"
+ports:
+  - "4403:4403/tcp"
+  - "4404:4404/tcp"
+```
+
+Labels are optional; when provided, supply one non-empty label per unique port
+in the same order. Labels cannot contain commas. Each connection's listener
+port and label appear in the dashboard and metrics JSON, including after
+disconnection. If host and container ports differ, configure and label the
+container port. A label identifies the port, **not an authenticated client**:
+anyone who can reach that port can use it, and multiple clients can share it.
+All listeners share the same upstream connection, client limit and filters.
 
 ```bash
 docker compose up -d

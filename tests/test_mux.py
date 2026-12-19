@@ -11,6 +11,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 import metrics_ui
 
@@ -26,6 +27,7 @@ SPEC.loader.exec_module(mux)
 class EnvironmentConfigurationTests(unittest.TestCase):
     def test_endpoint_and_instance_settings_can_be_overridden(self):
         env = os.environ.copy()
+        env.pop("MESHTASTIC_MUX_LISTEN_LABELS", None)
         env.update(
             {
                 "MESHTASTIC_MUX_REAL_NODE_HOST": "10.10.10.130",
@@ -53,6 +55,98 @@ class EnvironmentConfigurationTests(unittest.TestCase):
         self.assertIn("FILTER_CLIENT_ADMIN=False", result.stdout)
         self.assertIn("FILTER_CLIENT_CONFIG=True", result.stdout)
         self.assertIn("FILTER_CLIENT_MODULE_CONFIG=True", result.stdout)
+
+    def test_multiple_listeners_are_reported_by_check(self):
+        env = os.environ.copy()
+        env["MESHTASTIC_MUX_LISTEN_PORT"] = "4403,4404"
+        env["MESHTASTIC_MUX_LISTEN_LABELS"] = "Phone,Bot"
+        result = subprocess.run(
+            [sys.executable, str(ROOT / "meshtastic_tcp_mux.py"), "--check"],
+            check=True, capture_output=True, text=True, env=env,
+        )
+        self.assertIn("LISTEN_PORT=4403,4404\n", result.stdout)
+        self.assertIn("LISTEN_LABELS=Phone,Bot\n", result.stdout)
+
+    def test_listener_configuration_validation(self):
+        for ports, labels, expected in (
+            ("4403", None, {4403: ""}),
+            (" 4403, 4404 ", "Phone, Bot", {4403: "Phone", 4404: "Bot"}),
+            ("4403,4404", None, {4403: "", 4404: ""}),
+        ):
+            with self.subTest(ports=ports, labels=labels), \
+                 mock.patch.object(mux, "LISTEN_PORT", ports), mock.patch.object(mux, "LISTEN_LABELS", labels):
+                self.assertEqual(mux.listener_config(), expected)
+        for ports, labels in (
+            ("", None), ("4403,", None), ("abc", None), ("0", None),
+            ("65536", None), ("4403,4403", None), ("4403,4404", "Phone"),
+            ("4403,4404", "Phone,"),
+        ):
+            with self.subTest(ports=ports, labels=labels), \
+                 mock.patch.object(mux, "LISTEN_PORT", ports), mock.patch.object(mux, "LISTEN_LABELS", labels):
+                with self.assertRaises(ValueError):
+                    mux.listener_config()
+
+
+class ListenerTests(unittest.TestCase):
+    def test_multiple_listener_events_and_cleanup(self):
+        with mock.patch.object(mux, "LISTEN_PORT", "4403,4404"), \
+             mock.patch.object(mux, "LISTEN_LABELS", "Phone,Bot"):
+            service = mux.MeshtasticTcpMux()
+        servers = [mock.Mock(), mock.Mock()]
+        selector = mock.Mock()
+        selector.get_key.side_effect = KeyError
+
+        def select_events(timeout):
+            service.stop_event.set()
+            return [(SimpleNamespace(data=call.kwargs["data"]), selectors.EVENT_READ)
+                    for call in selector.register.call_args_list]
+
+        selector.select.side_effect = select_events
+        with mock.patch.object(mux.socket, "socket", side_effect=servers), \
+             mock.patch.object(mux.selectors, "DefaultSelector", return_value=selector), \
+             mock.patch.object(mux, "set_common_sockopts"), \
+             mock.patch.object(service, "_accept_client") as accept:
+            service._server_loop()
+        servers[0].bind.assert_called_once_with((mux.LISTEN_HOST, 4403))
+        servers[1].bind.assert_called_once_with((mux.LISTEN_HOST, 4404))
+        self.assertEqual(accept.call_args_list, [
+            mock.call(servers[0], selector, 4403, "Phone"),
+            mock.call(servers[1], selector, 4404, "Bot"),
+        ])
+        for server in servers:
+            server.close.assert_called_once()
+        self.assertEqual(service._listen_socks, {})
+        selector.close.assert_called_once()
+
+    def test_failed_bind_closes_all_sockets(self):
+        with mock.patch.object(mux, "LISTEN_PORT", "4403,4404"), \
+             mock.patch.object(mux, "LISTEN_LABELS", None):
+            service = mux.MeshtasticTcpMux()
+        servers = [mock.Mock(), mock.Mock()]
+        servers[1].bind.side_effect = OSError("address in use")
+        selector = mock.Mock()
+        selector.get_key.side_effect = KeyError
+        with mock.patch.object(mux.socket, "socket", side_effect=servers), \
+             mock.patch.object(mux.selectors, "DefaultSelector", return_value=selector), \
+             mock.patch.object(mux, "set_common_sockopts"), self.assertRaises(OSError):
+            service._server_loop()
+        for server in servers:
+            server.close.assert_called_once()
+        self.assertFalse(service._listen_socket_bound())
+        selector.close.assert_called_once()
+
+    def test_health_requires_every_configured_listener(self):
+        with mock.patch.object(mux, "LISTEN_PORT", "4403,4404"), \
+             mock.patch.object(mux, "LISTEN_LABELS", None):
+            service = mux.MeshtasticTcpMux()
+        servers = [mock.Mock(), mock.Mock()]
+        for port, server in zip((4403, 4404), servers):
+            server.fileno.return_value = 10
+            server.getsockname.return_value = (mux.LISTEN_HOST, port)
+        service._listen_socks = dict(zip((4403, 4404), servers))
+        self.assertTrue(service._listen_socket_bound())
+        servers[1].fileno.return_value = -1
+        self.assertFalse(service._listen_socket_bound())
 
 
 class FrameParserTests(unittest.TestCase):
@@ -173,10 +267,33 @@ class MetricsTests(unittest.TestCase):
         selector = mock.Mock()
         selector.get_key.side_effect = KeyError
         with mock.patch.object(mux, "set_common_sockopts"):
-            service._accept_client(server, selector)
+            service._accept_client(server, selector, 4404, "Phone")
         record = service.metrics.snapshot()["clients"][0]
         self.assertEqual((record["address"], record["port"]), ("198.51.100.27", 32123))
+        self.assertEqual((record["listen_port"], record["listen_label"]), (4404, "Phone"))
+        service.metrics.disconnect(1, "closed")
+        record = service.metrics.snapshot()["recent_clients"][0]
+        self.assertEqual((record["listen_port"], record["listen_label"]), (4404, "Phone"))
         connection.getsockname.assert_not_called()
+
+    def test_sessions_on_different_listeners_keep_independent_labels(self):
+        service = mux.MeshtasticTcpMux()
+        service.metrics = metrics_ui.Metrics("test-instance")
+        selector = mock.Mock()
+        selector.get_key.side_effect = KeyError
+        server = mock.Mock()
+        server.accept.side_effect = [
+            (mock.Mock(), ("198.51.100.27", 32123)),
+            (mock.Mock(), ("198.51.100.27", 32124)),
+        ]
+        with mock.patch.object(mux, "set_common_sockopts"):
+            service._accept_client(server, selector, 4403, "Phone")
+            service._accept_client(server, selector, 4404, "Bot")
+        records = service.metrics.snapshot()["clients"]
+        self.assertEqual([(r["listen_port"], r["listen_label"]) for r in records],
+                         [(4403, "Phone"), (4404, "Bot")])
+        service.metrics.bytes(1, "bytes_from_client", 4)
+        self.assertEqual([r["bytes_from_client"] for r in service.metrics.snapshot()["clients"]], [4, 0])
 
     @unittest.skipIf(mux.mesh_pb2 is None, "Meshtastic protobuf package unavailable")
     def test_synthetic_protobuf_categories(self):
@@ -199,7 +316,7 @@ class MetricsTests(unittest.TestCase):
         sockets = [mock.Mock(), mock.Mock()]
         clients = [mux.Client(sock, ("local", i), i) for i, sock in enumerate(sockets, 1)]
         for client in clients:
-            service.metrics.connect(client.cid, client.addr)
+            service.metrics.connect(client.cid, client.addr, 4405, "")
             service.clients[client.cid] = client
         selector = mock.Mock()
         service._broadcast(b"abc", "packet:TEXT_MESSAGE_APP")
@@ -226,7 +343,7 @@ class MetricsTests(unittest.TestCase):
         service.metrics = metrics_ui.Metrics("test-instance")
         client = mux.Client(mock.Mock(), ("local", 1), 1)
         service.clients[1] = client
-        service.metrics.connect(1, client.addr)
+        service.metrics.connect(1, client.addr, 4405, "")
         metadata = {"decode_status": "decoded", "frame_fields": ["packet"], "application": "ADMIN_APP"}
         frame = mux.Frame(b"x", mux.pack_frame(b"x"))
         with mock.patch.object(mux, "client_frame_allowed", return_value=(False, "blocked")), \
@@ -290,6 +407,7 @@ class MetricsTests(unittest.TestCase):
     def test_dashboard_renders_directional_category_columns(self):
         client = {
             "id": 3, "address": "192.0.2.1", "port": 1234,
+            "listen_port": 4404, "listen_label": "Phone",
             "connected_at": 1,
             "bytes_from_client": 156, "bytes_to_client": 43022,
             "frames_from_client": {"packet:ADMIN_APP": 2, "control:heartbeat": 12},
@@ -352,18 +470,19 @@ setImmediate(async () => {
   const index = name => headers.indexOf(name);
   assert.strictEqual(rows.length, 3);
   assert.strictEqual(rows[1].children[0].rowSpan, 2);
-  assert.strictEqual(rows[1].children[3].textContent, 'Send');
+  assert.strictEqual(rows[1].children[2].textContent, 'Phone (4404)');
+  assert.strictEqual(rows[1].children[4].textContent, 'Send');
   assert.strictEqual(rows[2].children[0].textContent, 'Recv');
   assert.strictEqual(rows[1].children[index('ADM')].textContent, '2');
   assert.strictEqual(rows[1].children[index('POS')].textContent, '0');
-  assert.strictEqual(rows[2].children[index('POS') - 3].textContent, '170');
-  assert.strictEqual(rows[2].children[index('NINFO') - 3].textContent, '9');
-  assert.strictEqual(rows[2].children[index('ID+NODE') - 3].textContent, '55');
-  assert.strictEqual(rows[2].children[index('packet:NEW_APP') - 3].textContent, '4');
+  assert.strictEqual(rows[2].children[index('POS') - 4].textContent, '170');
+  assert.strictEqual(rows[2].children[index('NINFO') - 4].textContent, '9');
+  assert.strictEqual(rows[2].children[index('ID+NODE') - 4].textContent, '55');
+  assert.strictEqual(rows[2].children[index('packet:NEW_APP') - 4].textContent, '4');
   assert.match(rows[0].children[index('POS')].children[0].title, /Position packet/);
   assert.match(rows[0].children[index('NINFO')].children[0].title, /Node information packet/);
   assert.match(rows[0].children[index('ID+NODE')].children[0].title, /Frame identifier \\+ Node information/);
-  assert.match(rows[1].children[3].title, /includes blocked frames/);
+  assert.match(rows[1].children[4].title, /includes blocked frames/);
   assert.match(elements.legend.textContent, /POS = Position packet/);
   const knownLabels = new Set();
   for (const key of sample.known_categories) {
@@ -375,12 +494,12 @@ setImmediate(async () => {
   }
   const recent = elements.recent.children[0].children;
   assert.strictEqual(recent[1].children[index('WCFG')].textContent, '1');
-  assert.strictEqual(recent[2].children[index('NODE') - 3].textContent, '106');
+  assert.strictEqual(recent[2].children[index('NODE') - 4].textContent, '106');
 
   function metric(direction, label, section = 'clients') {
     const table = elements[section].children[0].children;
     const columns = table[0].children.map(cell => cell.textContent);
-    return table[direction === 'send' ? 1 : 2].children[columns.indexOf(label) - (direction === 'send' ? 0 : 3)];
+    return table[direction === 'send' ? 1 : 2].children[columns.indexOf(label) - (direction === 'send' ? 0 : 4)];
   }
   assert.strictEqual(metric('send', 'ADM').style.animation, undefined);
   clock = 5000;
@@ -415,9 +534,12 @@ setImmediate(async () => {
   clock = 16000;
   await update();
   assert.strictEqual(metric('send', 'ADM', 'recent').style.animation, 'send-activity 60s linear -4s');
+  assert.strictEqual(elements.recent.children[0].children[1].children[2].textContent, 'Phone (4404)');
+  moved.listen_label = '';
   moved.frames_from_client['packet:ADMIN_APP'] = 0;
   clock = 17000;
   await update();
+  assert.strictEqual(elements.recent.children[0].children[1].children[2].textContent, '4404');
   assert.strictEqual(metric('send', 'ADM', 'recent').style.animation, undefined);
   clock = 35000;
   await update();

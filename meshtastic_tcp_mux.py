@@ -46,7 +46,8 @@ REAL_NODE_HOST = os.environ.get("MESHTASTIC_MUX_REAL_NODE_HOST", "192.168.86.130
 REAL_NODE_PORT = int(os.environ.get("MESHTASTIC_MUX_REAL_NODE_PORT", "4403"))
 
 LISTEN_HOST = os.environ.get("MESHTASTIC_MUX_LISTEN_HOST", "0.0.0.0")
-LISTEN_PORT = int(os.environ.get("MESHTASTIC_MUX_LISTEN_PORT", "4405"))
+LISTEN_PORT = os.environ.get("MESHTASTIC_MUX_LISTEN_PORT", "4405")
+LISTEN_LABELS = os.environ.get("MESHTASTIC_MUX_LISTEN_LABELS")
 
 MAX_CLIENTS = 12
 CLIENT_IDLE_TIMEOUT_SECONDS = 0        # 0 disables idle timeout
@@ -105,6 +106,20 @@ AUDIT_SEND_TIMEOUT_SECONDS = float(os.environ.get("MESHTASTIC_MUX_AUDIT_SEND_TIM
 METRICS_ENABLED = _env_bool("MESHTASTIC_MUX_METRICS_ENABLED", False)
 METRICS_HOST = os.environ.get("MESHTASTIC_MUX_METRICS_HOST", "127.0.0.1")
 METRICS_PORT = int(os.environ.get("MESHTASTIC_MUX_METRICS_PORT", "4407"))
+
+
+def listener_config() -> Dict[int, str]:
+    raw_ports = str(LISTEN_PORT).split(",")
+    try:
+        ports = [int(port.strip()) for port in raw_ports]
+    except ValueError as exc:
+        raise ValueError("MESHTASTIC_MUX_LISTEN_PORT must contain comma-separated port numbers") from exc
+    if any(port < 1 or port > 65535 for port in ports) or len(set(ports)) != len(ports):
+        raise ValueError("MESHTASTIC_MUX_LISTEN_PORT must contain unique ports from 1 to 65535")
+    labels = [label.strip() for label in LISTEN_LABELS.split(",")] if LISTEN_LABELS is not None else [""] * len(ports)
+    if len(labels) != len(ports) or (LISTEN_LABELS is not None and not all(labels)):
+        raise ValueError("MESHTASTIC_MUX_LISTEN_LABELS must contain one non-empty label per port")
+    return dict(zip(ports, labels))
 
 
 # =============================================================================
@@ -471,7 +486,8 @@ class MeshtasticTcpMux:
         self._upstream_connected = threading.Event()
         self._upstream_state = "starting"
         self._upstream_last_rx_monotonic: Optional[float] = None
-        self._listen_sock: Optional[socket.socket] = None
+        self.listen_ports = listener_config()
+        self._listen_socks: Dict[int, socket.socket] = {}
         self._listener_selector: Optional[selectors.BaseSelector] = None
         self._listener_thread: Optional[threading.Thread] = None
         self._upstream_thread: Optional[threading.Thread] = None
@@ -584,14 +600,15 @@ class MeshtasticTcpMux:
         with self.selector_lock:
             selector = self._listener_selector
             self._close_all_clients(selector, "service stopping")
-            if self._listen_sock is not None:
-                close_quietly(self._listen_sock)
-                self._listen_sock = None
+            for sock in self._listen_socks.values():
+                close_quietly(sock)
+            self._listen_socks.clear()
 
     def _print_startup(self) -> None:
         logging.info("%s starting", SERVICE_NAME)
         logging.info("upstream node: %s:%d", REAL_NODE_HOST, REAL_NODE_PORT)
-        logging.info("listen: %s:%d", LISTEN_HOST, LISTEN_PORT)
+        for port, label in self.listen_ports.items():
+            logging.info("listen: %s:%d%s", LISTEN_HOST, port, f" ({label})" if label else "")
         logging.info("max clients: %d", MAX_CLIENTS)
         logging.info(
             "upstream idle watchdog: %s",
@@ -712,30 +729,31 @@ class MeshtasticTcpMux:
         logging.info("listener thread stopped")
 
     def _server_loop(self) -> None:
-        server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        set_common_sockopts(server)
-        server.bind((LISTEN_HOST, LISTEN_PORT))
-        server.listen(MAX_CLIENTS)
-        server.setblocking(False)
-
         selector = selectors.DefaultSelector()
-        self._safe_register(selector, server, selectors.EVENT_READ, "server")
+        servers: Dict[int, socket.socket] = {}
         parser = FrameParser("client")
-
-        with self.selector_lock:
-            self._listen_sock = server
-            self._listener_selector = selector
-
-        logging.info("listen socket bound to %s:%d", LISTEN_HOST, LISTEN_PORT)
-
         try:
+            for port, label in self.listen_ports.items():
+                server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                servers[port] = server
+                set_common_sockopts(server)
+                server.bind((LISTEN_HOST, port))
+                server.listen(MAX_CLIENTS)
+                server.setblocking(False)
+                self._safe_register(selector, server, selectors.EVENT_READ, (server, port, label))
+                logging.info("listen socket bound to %s:%d", LISTEN_HOST, port)
+            with self.selector_lock:
+                self._listen_socks = servers.copy()
+                self._listener_selector = selector
+
             while not self.stop_event.is_set():
                 with self.selector_lock:
                     events = selector.select(timeout=0.5)
                 self._listener_progress_monotonic = time.monotonic()
                 for key, mask in events:
-                    if key.data == "server":
-                        self._accept_client(server, selector)
+                    if isinstance(key.data, tuple):
+                        server, port, label = key.data
+                        self._accept_client(server, selector, port, label)
                     else:
                         client: Client = key.data
                         if mask & selectors.EVENT_READ:
@@ -747,10 +765,10 @@ class MeshtasticTcpMux:
             logging.info("listener loop cleaning up")
             with self.selector_lock:
                 self._close_all_clients(selector, "listener restarting")
-                self._safe_unregister(selector, server)
-                close_quietly(server)
-                if self._listen_sock is server:
-                    self._listen_sock = None
+                for server in servers.values():
+                    self._safe_unregister(selector, server)
+                    close_quietly(server)
+                self._listen_socks.clear()
                 if self._listener_selector is selector:
                     self._listener_selector = None
                 selector.close()
@@ -779,7 +797,9 @@ class MeshtasticTcpMux:
         except Exception as exc:
             logging.debug("socket unregister failed: %s", exc)
 
-    def _accept_client(self, server: socket.socket, selector: selectors.BaseSelector) -> None:
+    def _accept_client(
+        self, server: socket.socket, selector: selectors.BaseSelector, listen_port: int, listen_label: str
+    ) -> None:
         try:
             sock, addr = server.accept()
         except OSError as exc:
@@ -797,7 +817,7 @@ class MeshtasticTcpMux:
             self._next_client_id += 1
             client = Client(sock=sock, addr=addr, cid=cid)
             if self.metrics is not None:
-                self.metrics.connect(client.cid, client.addr)
+                self.metrics.connect(client.cid, client.addr, listen_port, listen_label)
             self.clients[cid] = client
 
         set_common_sockopts(sock)
@@ -1183,14 +1203,18 @@ class MeshtasticTcpMux:
 
     def _listen_socket_bound(self) -> bool:
         with self.selector_lock:
-            sock = self._listen_sock
-            if sock is None or sock.fileno() < 0:
+            if set(self._listen_socks) != set(self.listen_ports):
                 return False
-            try:
-                host, port = sock.getsockname()[:2]
-            except OSError:
-                return False
-        return port == LISTEN_PORT and (LISTEN_HOST in ("0.0.0.0", host) or host == LISTEN_HOST)
+            for expected_port, sock in self._listen_socks.items():
+                if sock.fileno() < 0:
+                    return False
+                try:
+                    host, port = sock.getsockname()[:2]
+                except OSError:
+                    return False
+                if port != expected_port or not (LISTEN_HOST in ("0.0.0.0", host) or host == LISTEN_HOST):
+                    return False
+        return True
 
     def _health_loop(self) -> None:
         self._systemd_notify("READY=1\nSTATUS=meshtastic-tcp-mux running")
@@ -1209,7 +1233,7 @@ class MeshtasticTcpMux:
                 continue
 
             if not health["listening"]:
-                logging.error("health check failed: port %d not listening", LISTEN_PORT)
+                logging.error("health check failed: a configured listen port is not listening")
                 self._request_exit(1, "listener thread alive but listen socket is not bound")
                 break
 
@@ -1361,7 +1385,9 @@ def show_config() -> None:
     print(f"REAL_NODE_HOST={REAL_NODE_HOST}")
     print(f"REAL_NODE_PORT={REAL_NODE_PORT}")
     print(f"LISTEN_HOST={LISTEN_HOST}")
-    print(f"LISTEN_PORT={LISTEN_PORT}")
+    listeners = listener_config()
+    print(f"LISTEN_PORT={','.join(str(port) for port in listeners)}")
+    print(f"LISTEN_LABELS={','.join(listeners.values())}")
     print(f"MAX_CLIENTS={MAX_CLIENTS}")
     print(f"CACHE_REPLAY_TO_NEW_CLIENTS={CACHE_REPLAY_TO_NEW_CLIENTS}")
     print(f"FILTER_CLIENT_ADMIN={FILTER_CLIENT_ADMIN}")

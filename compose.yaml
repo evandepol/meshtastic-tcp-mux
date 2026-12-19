@@ -9,8 +9,10 @@ services:
       MESHTASTIC_MUX_REAL_NODE_PORT: "4403"
       
       MESHTASTIC_MUX_LISTEN_HOST: "0.0.0.0"
-      # Change this to the port you want to provide the service on to downstream clients
+      # For multiple labeled listeners, use e.g. "4403,4404" and "Phone,Bot".
+      # Publish each configured port below. Labels identify ports, not authenticated clients.
       MESHTASTIC_MUX_LISTEN_PORT: "4403"
+      # MESHTASTIC_MUX_LISTEN_LABELS: "Phone,Bot"
 
       # Uncomment these and the port below to enable the unauthenticated dashboard on a trusted LAN.
       # MESHTASTIC_MUX_METRICS_ENABLED: "true"
@@ -18,5 +20,6 @@ services:
       # MESHTASTIC_MUX_METRICS_PORT: "4407"
     ports:
       - "4403:4403/tcp"
+      # - "4404:4404/tcp"
       # Match the container port to MESHTASTIC_MUX_METRICS_PORT.
       # - "4407:4407/tcp"
