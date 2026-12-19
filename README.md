@@ -457,7 +457,7 @@ frames written to each client's socket by category. Socket writes are not
 confirmed delivery; client frames include blocked frames. JSON also includes
 frames queued to each client. The dashboard shows send and receive rows per
 session; category headers have tooltips and a legend. Changed counters flash
-green for send or blue for receive, fading over ten seconds. Changes are
+green for send or blue for receive, fading over one minute. Changes are
 detected on refresh; the first snapshot is the baseline. Connection IDs identify
 sessions, not clients across reconnects. Samples are taken every five seconds;
 up to one hour of samples, 500 connection events, and 100 closed sessions are

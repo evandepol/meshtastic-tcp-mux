@@ -136,7 +136,7 @@ th{background:#eee}small{color:#555}pre{white-space:pre-wrap}svg{width:100%;heig
 </style></head><body><h1>Mux metrics</h1>
 <p id="status">Loading...</p><p><small>Send: client to mux (includes blocked frames; not proof of mesh transmission).
 Recv: mux to client socket (not proof of receipt). Bytes are socket bytes. Green/blue cells show send/receive
-activity detected on refresh and fade over 10 seconds. History resets on restart.</small></p>
+activity detected on refresh and fade over 60 seconds. History resets on restart.</small></p>
 <h2>Traffic rate</h2><p><small>Frames per second: radio to mux (blue), clients to mux (green).</small></p>
 <svg id="traffic" viewBox="0 0 1000 100" preserveAspectRatio="none" aria-label="Traffic rate chart"></svg>
 <h2>Connection activity</h2><p><small>Connections per second: upstream (blue), clients (green). Includes initial connections.</small></p>
@@ -213,6 +213,7 @@ const categoryNames = new Map([
 ]);
 let previousValues = null;
 const activeSince = new Map();
+const activityFadeMs = 60000;
 let refreshing = false;
 function categoryInfo(category){
  const known=categoryNames.get(category);
@@ -250,7 +251,7 @@ function table(id,rows,categories,now,nextValues) {
    const started=activeSince.get(key);
    if(started !== undefined){
     const elapsed=now-started;
-    if(elapsed < 10000) e.style.animation=direction+'-activity 10s linear -'+(elapsed/1000)+'s';
+    if(elapsed < activityFadeMs) e.style.animation=direction+'-activity '+(activityFadeMs/1000)+'s linear -'+(elapsed/1000)+'s';
     else activeSince.delete(key);
    }
   }
