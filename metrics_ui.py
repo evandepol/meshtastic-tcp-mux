@@ -130,7 +130,7 @@ _PAGE = b"""<!doctype html>
 body{font:15px system-ui;margin:1em;padding:0;color:#20242a}
 table{border-collapse:collapse;width:100%;margin-bottom:1em}th,td{text-align:left;padding:.4em;border-bottom:1px solid #ddd;white-space:nowrap}
 th{background:#eee}small{color:#555}pre{white-space:pre-wrap}svg{width:100%;height:100px;border:1px solid #ddd}
-.table-container{overflow-x:auto}abbr{cursor:help}#legend span{display:inline-block;margin:.2em 1em .2em 0}
+.table-container{overflow-x:auto}abbr{cursor:help}#legend{font-size:.85em}#legend span{display:inline-block;margin:.2em 1em .2em 0}
 @keyframes send-activity{from{background-color:rgb(110,190,130)}to{background-color:transparent}}
 @keyframes recv-activity{from{background-color:rgb(120,180,220)}to{background-color:transparent}}
 </style></head><body><h1>Mux metrics</h1>
@@ -148,17 +148,55 @@ activity detected on refresh and fade over 10 seconds. History resets on restart
 <h2>Recent connection events</h2><pre id="events"></pre>
 <script>
 const categoryNames = new Map([
+ ['packet:UNKNOWN_APP',['UNKAPP','Unknown application packet']],
  ['packet:ADMIN_APP',['ADM','Administration packet']],
+ ['packet:REMOTE_HARDWARE_APP',['HW','Remote hardware packet']],
  ['packet:POSITION_APP',['POS','Position packet']],
+ ['packet:NODEINFO_APP',['NINFO','Node information packet']],
  ['packet:TELEMETRY_APP',['TEL','Telemetry packet']],
  ['packet:ROUTING_APP',['RTE','Routing packet']],
  ['packet:TEXT_MESSAGE_APP',['TXT','Text message packet']],
+ ['packet:TEXT_MESSAGE_COMPRESSED_APP',['CTXT','Compressed text message packet']],
+ ['packet:WAYPOINT_APP',['WAY','Waypoint packet']],
+ ['packet:AUDIO_APP',['AUD','Audio packet']],
+ ['packet:DETECTION_SENSOR_APP',['DETECT','Detection sensor packet']],
+ ['packet:ALERT_APP',['ALERT','Alert packet']],
+ ['packet:KEY_VERIFICATION_APP',['KEY','Key verification packet']],
+ ['packet:REMOTE_SHELL_APP',['SHELL','Remote shell packet']],
+ ['packet:REPLY_APP',['REPLY','Reply packet']],
+ ['packet:IP_TUNNEL_APP',['IP','IP tunnel packet']],
+ ['packet:PAXCOUNTER_APP',['PAX','Paxcounter packet']],
+ ['packet:STORE_FORWARD_PLUSPLUS_APP',['SF++','Store and forward plus plus packet']],
+ ['packet:NODE_STATUS_APP',['NSTAT','Node status packet']],
+ ['packet:SERIAL_APP',['SER','Serial packet']],
+ ['packet:STORE_FORWARD_APP',['S&F','Store and forward packet']],
+ ['packet:RANGE_TEST_APP',['RANGE','Range test packet']],
+ ['packet:ZPS_APP',['ZPS','ZPS packet']],
+ ['packet:SIMULATOR_APP',['SIM','Simulator packet']],
+ ['packet:TRACEROUTE_APP',['TRACE','Traceroute packet']],
+ ['packet:NEIGHBORINFO_APP',['NBR','Neighbor information packet']],
+ ['packet:ATAK_PLUGIN',['ATAK','ATAK plugin packet']],
+ ['packet:MAP_REPORT_APP',['MAP','Map report packet']],
+ ['packet:POWERSTRESS_APP',['PWR','Power stress packet']],
+ ['packet:LORAWAN_BRIDGE',['LORA','LoRaWAN bridge packet']],
+ ['packet:RETICULUM_TUNNEL_APP',['RETIC','Reticulum tunnel packet']],
+ ['packet:CAYENNE_APP',['CAY','Cayenne packet']],
+ ['packet:ATAK_PLUGIN_V2',['ATAK2','ATAK plugin v2 packet']],
+ ['packet:GROUPALARM_APP',['GRP','Group alarm packet']],
+ ['packet:PRIVATE_APP',['PRIV','Private application packet']],
+ ['packet:ATAK_FORWARDER',['ATAKF','ATAK forwarder packet']],
+ ['packet:MAX',['MAX','Maximum port number']],
  ['packet:other',['PKT','Other or unidentified packet']],
+ ['control:id',['ID','Frame identifier']],
  ['control:want_config_id',['WCFG','Configuration request']],
+ ['control:disconnect',['DISC','Disconnect request']],
+ ['control:xmodemPacket',['XMDM','XMODEM packet']],
+ ['control:mqttClientProxyMessage',['MQTT','MQTT client proxy message']],
  ['control:heartbeat',['HBT','Heartbeat']],
  ['control:my_info',['INFO','Local node information']],
  ['control:deviceuiConfig',['UI','Device UI configuration']],
  ['control:node_info',['NODE','Node information']],
+ ['control:log_record',['LOG','Log record']],
  ['control:metadata',['META','Device metadata']],
  ['control:empty',['EMPTY','Control frame with no populated fields']],
  ['control:channel',['CHAN','Channel configuration']],
@@ -167,6 +205,9 @@ const categoryNames = new Map([
  ['control:fileInfo',['FILE','File information']],
  ['control:config_complete_id',['DONE','Configuration completion']],
  ['control:queueStatus',['QUEUE','Radio queue status']],
+ ['control:rebooted',['BOOT','Radio reboot notification']],
+ ['control:clientNotification',['NOTICE','Client notification']],
+ ['control:lockdown_status',['LOCK','Lockdown status']],
  ['undecodable',['ERR','Frame could not be decoded']],
  ['unknown',['UNK','Category unavailable']]
 ]);
@@ -174,7 +215,13 @@ let previousValues = null;
 const activeSince = new Map();
 let refreshing = false;
 function categoryInfo(category){
- return categoryNames.get(category) || [category,category];
+ const known=categoryNames.get(category);
+ if(known)return known;
+ if(category.startsWith('control:') && category.includes(',')){
+  const parts=category.slice(8).split(',').map(field=>categoryNames.get('control:'+field) || [field,field]);
+  return [parts.map(part=>part[0]).join('+'),parts.map(part=>part[1]).join(' + ')];
+ }
+ return [category,category];
 }
 function legend(categories){
  const root=document.getElementById('legend');root.replaceChildren();
@@ -188,7 +235,7 @@ function table(id,rows,categories,now,nextValues) {
  const root=document.getElementById(id); root.replaceChildren();
  if(!rows.length){root.textContent='None';return}
  const t=document.createElement('table'),h=document.createElement('tr');
- ['Session','Address','Status','Direction','Bytes'].forEach(x=>{let e=document.createElement('th');e.textContent=x;h.append(e)});
+ ['Session','Peer address','Status','Direction','Bytes'].forEach(x=>{let e=document.createElement('th');e.textContent=x;if(x==='Peer address')e.title='TCP peer seen by the mux; NAT or a proxy may hide the original client address';h.append(e)});
  categories.forEach(category=>{let [label,description]=categoryInfo(category),th=document.createElement('th'),abbr=document.createElement('abbr');abbr.textContent=label;abbr.title=description+' ('+category+')';th.append(abbr);h.append(th)});
  t.append(h);
  rows.forEach(r=>{

@@ -163,6 +163,21 @@ class BackpressureTests(unittest.TestCase):
 
 
 class MetricsTests(unittest.TestCase):
+    def test_metrics_use_accepted_peer_address(self):
+        service = mux.MeshtasticTcpMux()
+        service.metrics = metrics_ui.Metrics("test-instance")
+        connection = mock.Mock(spec=socket.socket)
+        connection.getsockname.return_value = ("192.0.2.10", 4403)
+        server = mock.Mock(spec=socket.socket)
+        server.accept.return_value = (connection, ("198.51.100.27", 32123))
+        selector = mock.Mock()
+        selector.get_key.side_effect = KeyError
+        with mock.patch.object(mux, "set_common_sockopts"):
+            service._accept_client(server, selector)
+        record = service.metrics.snapshot()["clients"][0]
+        self.assertEqual((record["address"], record["port"]), ("198.51.100.27", 32123))
+        connection.getsockname.assert_not_called()
+
     @unittest.skipIf(mux.mesh_pb2 is None, "Meshtastic protobuf package unavailable")
     def test_synthetic_protobuf_categories(self):
         outbound = mux.mesh_pb2.ToRadio()
@@ -278,7 +293,10 @@ class MetricsTests(unittest.TestCase):
             "connected_at": 1,
             "bytes_from_client": 156, "bytes_to_client": 43022,
             "frames_from_client": {"packet:ADMIN_APP": 2, "control:heartbeat": 12},
-            "frames_written_to_client": {"packet:POSITION_APP": 170, "packet:NEW_APP": 4},
+            "frames_written_to_client": {
+                "packet:POSITION_APP": 170, "packet:NEW_APP": 4,
+                "packet:NODEINFO_APP": 9, "control:id,node_info": 55,
+            },
             "disconnected_at": None, "reason": None,
         }
         recent = {
@@ -289,6 +307,20 @@ class MetricsTests(unittest.TestCase):
         }
         data = {"instance": "test", "clients": [client], "recent_clients": [recent],
                 "history": [], "transitions": []}
+        known_categories = []
+        if mux.mesh_pb2 is not None and mux.portnums_pb2 is not None:
+            known_categories.extend("packet:" + name for name in mux.portnums_pb2.PortNum.keys())
+            for message in (mux.mesh_pb2.ToRadio, mux.mesh_pb2.FromRadio):
+                known_categories.extend(
+                    "control:" + field.name
+                    for field in message.DESCRIPTOR.fields if field.name != "packet"
+                )
+            known_categories.extend(
+                "control:id," + field.name
+                for field in mux.mesh_pb2.FromRadio.DESCRIPTOR.fields
+                if field.name not in ("id", "packet")
+            )
+        data["known_categories"] = sorted(set(known_categories))
         setup = """
 const assert = require('assert');
 class Element {
@@ -325,10 +357,22 @@ setImmediate(async () => {
   assert.strictEqual(rows[1].children[index('ADM')].textContent, '2');
   assert.strictEqual(rows[1].children[index('POS')].textContent, '0');
   assert.strictEqual(rows[2].children[index('POS') - 3].textContent, '170');
+  assert.strictEqual(rows[2].children[index('NINFO') - 3].textContent, '9');
+  assert.strictEqual(rows[2].children[index('ID+NODE') - 3].textContent, '55');
   assert.strictEqual(rows[2].children[index('packet:NEW_APP') - 3].textContent, '4');
   assert.match(rows[0].children[index('POS')].children[0].title, /Position packet/);
+  assert.match(rows[0].children[index('NINFO')].children[0].title, /Node information packet/);
+  assert.match(rows[0].children[index('ID+NODE')].children[0].title, /Frame identifier \\+ Node information/);
   assert.match(rows[1].children[3].title, /includes blocked frames/);
   assert.match(elements.legend.textContent, /POS = Position packet/);
+  const knownLabels = new Set();
+  for (const key of sample.known_categories) {
+    const [label, description] = categoryInfo(key);
+    assert.notStrictEqual(label, key, key);
+    assert.notStrictEqual(description, key, key);
+    assert(!knownLabels.has(label), 'duplicate abbreviation: ' + label);
+    knownLabels.add(label);
+  }
   const recent = elements.recent.children[0].children;
   assert.strictEqual(recent[1].children[index('WCFG')].textContent, '1');
   assert.strictEqual(recent[2].children[index('NODE') - 3].textContent, '106');

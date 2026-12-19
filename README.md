@@ -449,6 +449,9 @@ authentication or TLS**: use only on a trusted LAN and restrict access with a
 firewall. It exposes client addresses and traffic metadata. On a non-container
 host, enable metrics and choose an appropriate bind address.
 
+The displayed peer address is the TCP peer seen by the mux. Docker networking,
+NAT or a proxy may show an intermediary instead of the original client address.
+
 The dashboard counts socket bytes, client-originated frames by category, and
 frames written to each client's socket by category. Socket writes are not
 confirmed delivery; client frames include blocked frames. JSON also includes
