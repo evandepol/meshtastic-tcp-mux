@@ -257,6 +257,15 @@ class BackpressureTests(unittest.TestCase):
 
 
 class MetricsTests(unittest.TestCase):
+    def test_closed_session_history_is_limited_to_100(self):
+        metrics = metrics_ui.Metrics("test-instance")
+        for cid in range(101):
+            metrics.connect(cid, ("local", cid), 4403, "default")
+            metrics.disconnect(cid, "closed")
+        recent = metrics.snapshot()["recent_clients"]
+        self.assertEqual(len(recent), 100)
+        self.assertEqual([client["id"] for client in recent], list(range(1, 101)))
+
     def test_metrics_use_accepted_peer_address(self):
         service = mux.MeshtasticTcpMux()
         service.metrics = metrics_ui.Metrics("test-instance")
@@ -408,7 +417,7 @@ class MetricsTests(unittest.TestCase):
         client = {
             "id": 3, "address": "192.0.2.1", "port": 1234,
             "listen_port": 4404, "listen_label": "Phone",
-            "connected_at": 1,
+            "connected_at": 100,
             "bytes_from_client": 156, "bytes_to_client": 43022,
             "frames_from_client": {"packet:ADMIN_APP": 2, "control:heartbeat": 12},
             "frames_written_to_client": {
@@ -418,8 +427,8 @@ class MetricsTests(unittest.TestCase):
             "disconnected_at": None, "reason": None,
         }
         recent = {
-            **client, "id": 5, "disconnected_at": 1, "reason": "closed",
-            "connected_at": 2,
+            **client, "id": 5, "disconnected_at": 130, "reason": "closed",
+            "connected_at": 10,
             "frames_from_client": {"control:want_config_id": 1},
             "frames_written_to_client": {"control:node_info": 106},
         }
@@ -456,7 +465,9 @@ global.document = {
   createElementNS() { return new Element(); }
 };
 let clock = 0;
+let wallClock = 160000;
 global.performance = {now: () => clock};
+global.Date.now = () => wallClock;
 let sample = DATA;
 global.fetch = async () => ({ok:true, json:async () => sample});
 global.setInterval = () => {};
@@ -469,8 +480,12 @@ setImmediate(async () => {
   const headers = rows[0].children.map(cell => cell.textContent);
   const index = name => headers.indexOf(name);
   assert.strictEqual(rows.length, 3);
+  assert(!headers.includes('Peer address'));
+  assert(!elements.clients.textContent.includes('192.0.2.1'));
+  assert(!elements.recent.textContent.includes('192.0.2.1'));
   assert.strictEqual(rows[1].children[0].rowSpan, 2);
-  assert.strictEqual(rows[1].children[2].textContent, 'Phone (4404)');
+  assert.strictEqual(rows[1].children[1].textContent, 'Phone (4404)');
+  assert.strictEqual(rows[1].children[2].textContent, '1m 00s');
   assert.strictEqual(rows[1].children[4].textContent, 'Send');
   assert.strictEqual(rows[2].children[0].textContent, 'Recv');
   assert.strictEqual(rows[1].children[index('ADM')].textContent, '2');
@@ -494,7 +509,11 @@ setImmediate(async () => {
   }
   const recent = elements.recent.children[0].children;
   assert.strictEqual(recent[1].children[index('WCFG')].textContent, '1');
+  assert.strictEqual(recent[1].children[2].textContent, '2m 00s');
   assert.strictEqual(recent[2].children[index('NODE') - 4].textContent, '106');
+  wallClock = 165000;
+  await update();
+  assert.strictEqual(elements.clients.children[0].children[1].children[2].textContent, '1m 05s');
 
   function metric(direction, label, section = 'clients') {
     const table = elements[section].children[0].children;
@@ -528,18 +547,18 @@ setImmediate(async () => {
   assert.strictEqual(metric('recv', 'POS').style.animation, 'recv-activity 60s linear -10s');
   assert.strictEqual(metric('send', 'ADM').style.animation, 'send-activity 60s linear -3s');
   const moved = sample.clients.shift();
-  moved.disconnected_at = 15;
+  moved.disconnected_at = 165;
   moved.reason = 'closed';
   sample.recent_clients.push(moved);
   clock = 16000;
   await update();
   assert.strictEqual(metric('send', 'ADM', 'recent').style.animation, 'send-activity 60s linear -4s');
-  assert.strictEqual(elements.recent.children[0].children[1].children[2].textContent, 'Phone (4404)');
+  assert.strictEqual(elements.recent.children[0].children[1].children[1].textContent, 'Phone (4404)');
   moved.listen_label = '';
   moved.frames_from_client['packet:ADMIN_APP'] = 0;
   clock = 17000;
   await update();
-  assert.strictEqual(elements.recent.children[0].children[1].children[2].textContent, '4404');
+  assert.strictEqual(elements.recent.children[0].children[1].children[1].textContent, '4404');
   assert.strictEqual(metric('send', 'ADM', 'recent').style.animation, undefined);
   clock = 35000;
   await update();

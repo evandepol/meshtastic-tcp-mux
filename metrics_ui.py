@@ -235,11 +235,19 @@ function legend(categories){
   entry.textContent=label+' = '+description;entry.title=category;root.append(entry)
  })
 }
+function formatDuration(seconds){
+ const total=Math.max(0,Math.floor(seconds)),days=Math.floor(total/86400),hours=Math.floor(total%86400/3600),minutes=Math.floor(total%3600/60),remaining=total%60;
+ const pad=value=>String(value).padStart(2,'0');
+ if(days)return days+'d '+hours+'h';
+ if(hours)return hours+'h '+pad(minutes)+'m';
+ if(minutes)return minutes+'m '+pad(remaining)+'s';
+ return remaining+'s';
+}
 function table(id,rows,categories,now,nextValues) {
  const root=document.getElementById(id); root.replaceChildren();
  if(!rows.length){root.textContent='None';return}
  const t=document.createElement('table'),h=document.createElement('tr');
- ['Session','Peer address','Listener','Status','Direction','Bytes'].forEach(x=>{let e=document.createElement('th');e.textContent=x;if(x==='Peer address')e.title='TCP peer seen by the mux; NAT or a proxy may hide the original client address';if(x==='Listener')e.title='Configured listener label and port; not verified client identity';h.append(e)});
+ ['Session','Listener','Duration','Status','Direction','Bytes'].forEach(x=>{let e=document.createElement('th');e.textContent=x;if(x==='Listener')e.title='Configured listener label and port; not verified client identity';if(x==='Duration')e.title='Elapsed time since this connection was established';h.append(e)});
  categories.forEach(category=>{let [label,description]=categoryInfo(category),th=document.createElement('th'),abbr=document.createElement('abbr');abbr.textContent=label;abbr.title=description+' ('+category+')';th.append(abbr);h.append(th)});
  t.append(h);
  rows.forEach(r=>{
@@ -258,8 +266,9 @@ function table(id,rows,categories,now,nextValues) {
     else activeSince.delete(key);
    }
   }
-  cell(send,r.id,true);cell(send,r.address+':'+r.port,true);
+  cell(send,r.id,true);
   cell(send,(r.listen_label ? r.listen_label+' ('+r.listen_port+')' : r.listen_port ?? '-'),true);
+  cell(send,formatDuration(((r.disconnected_at ?? Date.now()/1000)-r.connected_at)),true);
   cell(send,r.disconnected_at?'Disconnected: '+r.reason:'Connected',true);
   cell(send,'Send',false,'Client to mux; includes blocked frames and does not prove mesh transmission');metric(send,r.bytes_from_client,'send','bytes');
   categories.forEach(category=>metric(send,r.frames_from_client[category] || 0,'send','category:'+category));

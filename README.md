@@ -466,17 +466,21 @@ For Docker Compose LAN access, uncomment the dashboard environment values and
 port mapping in [compose.yaml](compose.yaml); if changing the metrics port,
 also update the container side of the mapping. The dashboard has **no
 authentication or TLS**: use only on a trusted LAN and restrict access with a
-firewall. It exposes client addresses and traffic metadata. On a non-container
-host, enable metrics and choose an appropriate bind address.
+firewall. It exposes traffic metadata, and the JSON endpoint includes client
+addresses. On a non-container host, enable metrics and choose an appropriate
+bind address.
 
-The displayed peer address is the TCP peer seen by the mux. Docker networking,
-NAT or a proxy may show an intermediary instead of the original client address.
+The JSON peer address is the TCP peer seen by the mux. Docker networking, NAT
+or a proxy may show an intermediary instead of the original client address.
 
 The dashboard counts socket bytes, client-originated frames by category, and
 frames written to each client's socket by category. Socket writes are not
 confirmed delivery; client frames include blocked frames. JSON also includes
-frames queued to each client. The dashboard shows send and receive rows per
-session; category headers have tooltips and a legend. Changed counters flash
+frames queued to each client. The dashboard omits peer addresses and shows
+listener labels and connected duration (live elapsed time for open connections,
+total duration for closed sessions). It shows send and receive rows per session;
+category headers have
+tooltips and a legend. Changed counters flash
 green for send or blue for receive, fading over one minute. Changes are
 detected on refresh; the first snapshot is the baseline. Connection IDs identify
 sessions, not clients across reconnects. Samples are taken every five seconds;
